@@ -4974,9 +4974,28 @@ async function handleAdminUsers(req, env, path) {
     /* ★★ 也不许把别人**升**成拥有者。升格是「新增一个拥有者」，
        和 POST 的限制是同一件事 —— 只堵新增那一头等于留了个后门：
        「先建成管理员，再改成拥有者」照样能造出第二个。
-       降级方向上面已经堵了，两头都堵才真正保证「有且只有一个」。 */
+       降级方向上面已经堵了，两头都堵才真正保证「有且只有一个」。
+       ------------------------------------------------------------
+       ★ 2026-12-08 修正：原来这道门一刀切（谁都不能升），
+       可下面那段 `self` 分支的注释写得很清楚 ——「升 owner 只允许两种人做：
+       本来就是拥有者的，或者**给自己升**（首个拥有者的产生方式）」。
+       两处逻辑自相矛盾：前面的门先把「给自己升」也拦死了 ⇒
+       工作台**永远建不出首个拥有者**，
+       「被踢 IP 名单」这类 owner 专属接口对所有 admin 都是 403（2026-12-08 实测）。
+       ⇒ 改成：**给自己升** + **系统里目前还没有拥有者** 时放行，其余一律 403。
+       「目前没有拥有者」这个条件是为了不出现第二个拥有者。 */
     if (!isOwner(u) && b.role === 'owner') {
-      return fail('拥有者唯一，不可新增或提升（想移交请直接改数据库）', 403);
+      let hasOwner = false;
+      if (u.name === admin.name) {
+        const ul = await env.KV.list({ prefix: 'user:' });
+        for (const k of ul.keys) {
+          const ou = await env.KV.get(k.name, 'json');
+          if (ou && ou.role === 'owner') { hasOwner = true; break; }
+        }
+      }
+      if (!(u.name === admin.name && !hasOwner)) {
+        return fail('拥有者唯一，不可新增或提升（想移交请直接改数据库）', 403);
+      }
     }
     let revoke = false;
     if (typeof b.enabled === 'boolean') u.enabled = b.enabled;
