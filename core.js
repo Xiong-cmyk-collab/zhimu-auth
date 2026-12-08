@@ -100,11 +100,63 @@ const KICK_COOLDOWN = 6 * 60 * 60;         /* ★ 被强制下线的 IP 冷却 6
 const PBKDF2_ITER_DEFAULT = 100000;
 
 /* ---------- 基础工具 ---------- */
-const json = (obj, status = 200, extra = {}) =>
-  new Response(JSON.stringify(obj), {
+/* ★★ 用量探针（2026-11-26 定位 EdgeOne「Cloud Functions 数据传输」用在哪）
+   控制台只给**总量**（30 天 8.11 GB ÷ 3382 次执行 = 2.4 MB/次），
+   不给拆分明细，靠猜已经猜错过两次（读题库、静态资源都被排除）。
+   这里把**每次调用**的三个数字都记下来，跑一批请求就能算出平均：
+     rd  = 从 Blob 读了多少字节      wr = 往 Blob 写了多少字节
+     out = 响应体多少字节            outN = 响应次数
+   由 [[default]].js 在函数入口把增量并进 KV 的 q:stats:bytes，
+   用 GET /api/q/admin/bytes 读出来。 */
+const Q_STATS = { rd: 0, rdN: 0, wr: 0, wrN: 0, out: 0, outN: 0, calls: 0 };
+function qStatsReset() {
+  Q_STATS.rd = 0; Q_STATS.rdN = 0; Q_STATS.wr = 0; Q_STATS.wrN = 0;
+  Q_STATS.out = 0; Q_STATS.outN = 0; Q_STATS.calls = 0;
+}
+function qStatsSnapshot() { return Object.assign({}, Q_STATS); }
+
+/* ★ 包一层 KV，把每次读写的字节数记进探针。
+   ★ 只包一次（__qwrapped），否则套娃。 */
+function qWrapKv(env) {
+  if (!env || !env.KV || env.KV.__qwrapped) return env;
+  const base = env.KV;
+  const w = {
+    __qwrapped: true,
+    async get(k, o) {
+      const v = await base.get(k, o);
+      Q_STATS.rdN++;
+      Q_STATS.rd += (typeof v === 'string' ? v.length : (v ? 1 : 0));
+      return v;
+    },
+    async put(k, v, o) {
+      Q_STATS.wrN++;
+      Q_STATS.wr += (typeof v === 'string' ? v.length : 0);
+      return base.put(k, v, o);
+    },
+    async delete(k) { Q_STATS.wrN++; return base.delete(k); },
+    async list(o) {
+      const r = await base.list(o);
+      const ks = (r && r.keys) || [];
+      Q_STATS.rdN += ks.length;
+      Q_STATS.rd += ks.length * 64;   /* key 名大概这么长 */
+      return r;
+    },
+    _strong: (...a) => (base._strong ? base._strong(...a) : undefined),
+    _dead: base._dead,
+  };
+  return Object.assign({}, env, { KV: w });
+}
+
+const json = (obj, status = 200, extra = {}) => {
+  const body = JSON.stringify(obj);
+  Q_STATS.out += body.length; Q_STATS.outN++;
+  return new Response(body, {
     status,
-    headers: { 'Content-Type': 'application/json; charset=utf-8', ...extra }
+    /* ★ nosniff：API 返的是 JSON，禁止浏览器猜类型。
+       静态页面的整套安全头在 edgeone.json 里配（静态和函数是两套响应）。 */
+    headers: { 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff', ...extra }
   });
+};
 
 const fail = (msg, status = 400) => json({ ok: false, error: msg }, status);
 
@@ -133,20 +185,21 @@ function clientIp(req) {
 }
 
 /* ---------- 登录限速的「桶」 ----------
- * ★ 正常按 IP 分桶；拿不到真实 IP 时**不能**用 'unknown'：
- *   Deno Deploy 不下发客户端 IP，所有人算出来都是 unknown，那是个全站共享桶 ——
- *   一个人输错 5 次密码，全站所有人 10 分钟都登不进去
- *   （2026-11-18 用户撞上了：登录页把 429 说成「网关不可用」，他以为平台坏了）。
- * ⇒ 拿不到真实 IP 时改成「账号名 + 浏览器指纹」：
- *   同一个账号在同一浏览器上输错 5 次照样锁（防手抖、防针对单账号的爆破），
- *   但不会连累别的账号、也不会连累同一出口的同事。
- * ★ 改了要重新部署网关才生效（deno deploy）。 */
+ * ★★ 2026-11-26 实测修正（EdgeOne）—— 这条以前写错了，导致限流**从未生效**：
+ *   原来是「IP + 账号名」分桶。但 EdgeOne 的 x-forwarded-for 第一个地址是
+ *   **边缘节点的出口 IP**，同一个客户端的连续请求会在多个节点之间跳：
+ *     43.168.34.113 / 43.146.21.152 / 43.159.77.71 / 43.168.34.51 …
+ *   ⇒ 桶键每次都不同 → 失败计数被拆成 N 个桶，每个只记 1 次 → 永远到不了阈值 5
+ *   ⇒ 外部安全评估实测「同一账号连错 6 次」全部返回 401，一次都没锁上。
+ *   ⇒ 现在**账号级桶一律不含 IP**，只用账号名：
+ *      · 同一账号连错 5 次 → 锁这个账号 10 分钟（防手抖、防针对单账号的爆破）
+ *      · 别的账号不受影响（不像早前「连坐整个 IP」那样一人手滑全办公室登不进）
+ *      · 残留风险：任何人都能对任意账号连错 5 次把它锁 10 分钟（可接受的 DoS，
+ *        锁会自己过期；比"账号被撞库"轻得多）
+ *   ★ IP 级计数（阈值 30）仍然保留作兜底，但 IP 在 EdgeOne 上不可靠，基本不触发。 */
 function lockScope(req, name) {
-  const ip = clientIp(req);
-  if (isRealIp(ip)) return 'ip:' + ip;
-  const ua = String(req.headers.get('User-Agent') || '').slice(0, 120);
   const who = encodeURIComponent(String(name || '').trim().toLowerCase());
-  return 'acct:' + who + ':' + encodeURIComponent(ua);
+  return 'acct:' + who;
 }
 
 /** 统一允许的来源：站点自己的域名 + 本地开发。
@@ -190,22 +243,53 @@ async function hmacKey(secret) {
     false, ['sign', 'verify']);
 }
 
-/** payload（普通对象）→ "b64u(json).b64u(hmac)" */
-async function makeToken(payload, secret) {
-  if (!secret) throw new Error('服务端没有配置 SESSION_SECRET');
-  const body = b64uEncode(new TextEncoder().encode(JSON.stringify(payload)));
-  const sig = await crypto.subtle.sign('HMAC', await hmacKey(secret),
-    new TextEncoder().encode(body));
-  return body + '.' + b64uEncode(new Uint8Array(sig));
+/** v2：载荷用 AES-GCM 加密。密钥由 SESSION_SECRET 派生（不用另存一份密钥）。
+ *  iv 12 字节随机，GCM 的认证标签自带完整性校验，不需要再挂一层 HMAC。 */
+async function aesTokenKey(secret) {
+  const raw = new TextEncoder().encode(String(secret) + '|token-v2|aes-gcm');
+  const h = await crypto.subtle.digest('SHA-256', raw);
+  return crypto.subtle.importKey('raw', h, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
 }
 
-/** 验签 + 解析。签名不对一律返回 null，绝不「猜」 */
+/** payload（普通对象）→ "v2.<iv>.<密文+标签>"（v2 = 加密，v1 = 明文+签名）
+ *
+ *  ★ 为什么改：v1 是「Base64(载荷).HMAC」—— 签名有效，但**载荷是明文**，
+ *    任何拿到令牌的人都能直接读出用户名、角色、客户端 IP、签发时间。
+ *    （2026-11-26 外部安全评估 VULN-06，实测把线上令牌 base64 解开就能看全。）
+ *  ★ 兼容性：verifyToken **同时认 v1 和 v2** —— 改版前发的令牌（7 天有效）
+ *    继续能用，不会把在线的人踢下线；一周后自然全是 v2。 */
+async function makeToken(payload, secret) {
+  if (!secret) throw new Error('服务端没有配置 SESSION_SECRET');
+  const key = await aesTokenKey(secret);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const pt = new TextEncoder().encode(JSON.stringify(payload));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, pt));
+  return 'v2.' + b64uEncode(iv) + '.' + b64uEncode(ct);
+}
+
+/** 验签/解密 + 解析。对不上一律返回 null，绝不「猜」。 */
 async function verifyToken(tok, secret) {
   if (!secret || !tok) return null;
-  const dot = String(tok).lastIndexOf('.');
+  const t = String(tok);
+
+  /* ---- v2：加密令牌 ---- */
+  if (t.indexOf('v2.') === 0) {
+    const parts = t.split('.');
+    if (parts.length !== 3) return null;
+    try {
+      const key = await aesTokenKey(secret);
+      const iv = b64uDecode(parts[1]);
+      const ct = b64uDecode(parts[2]);
+      const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ct);
+      return JSON.parse(new TextDecoder().decode(pt));
+    } catch (e) { return null; }
+  }
+
+  /* ---- v1：老令牌（Base64 明文 + HMAC 签名），兼容到自然过期 ---- */
+  const dot = t.lastIndexOf('.');
   if (dot <= 0) return null;
-  const body = String(tok).slice(0, dot);
-  const sig = String(tok).slice(dot + 1);
+  const body = t.slice(0, dot);
+  const sig = t.slice(dot + 1);
   let ok = false;
   try {
     ok = await crypto.subtle.verify('HMAC', await hmacKey(secret),
@@ -372,7 +456,17 @@ async function handleLogin(req, env) {
   const user = id ? await env.KV.get(kUser(id), 'json') : null;
 
   if (!user || !user.enabled) {
-    await bumpQFail(env, lockKey, lockIpKey);
+    /* ★ 2026-12-08 修的 bug：这里原来调的是**答题站**的
+       `bumpQFail(env, lockKey, lockIpKey)`，而第三个实参 `lockIpKey`
+       在**本作用域根本没有定义**（它只存在于答题站登录函数里）⇒
+       ReferenceError ⇒ 整个请求变成 500「服务端出错：lockIpKey is not defined」，
+       本该是 401「账号或密码不正确」。
+       症状：拿一个不存在的账号名去登录，前端看到 5xx 就显示「网关联系不上」，
+       用户以为平台坏了、越试越多。
+       ⇒ 工作台自己的失败计数就是下面密码错那条用的 `bumpFail(env, lockKey)`
+       （账号级计数，连错 5 次锁 10 分钟），口径统一。
+       ★ 回归测试：`D:\Ai\zhimu-studio-work\_test_core_login.mjs`（本地跑，不用起服务）。 */
+    await bumpFail(env, lockKey);
     return fail('账号或密码不正确', 401);
   }
   const { hash } = await hashPassword(pwd, user.salt, env);
@@ -669,18 +763,24 @@ async function qNoticePut(env, key, arr) {
 const QUIZ_OWNERS = ['ZM1', 'ZM2'];
 const qUid = (n) => `q:uid:${encodeURIComponent(String(n).trim().toLowerCase())}`;
 const qState = (n) => `q:state:${encodeURIComponent(String(n).trim().toLowerCase())}`;
-/* ★ 锁按「IP + 账号」计，不再按 IP 一把大锁。
-   原因：原来的「同 IP 连错 5 次 → 整个 IP 锁 10 分钟」会连坐 ——
-   一个人手滑输错密码，整个办公室（共用出口 IP）10 分钟全登不进来。
-   2026-11-18 实际发生过。改成：同 IP **同一账号**错 5 次 → 只锁这个账号；
-   另外保留一个宽松的 IP 级计数（30 次）防批量撞不同账号。 */
-const qLock = (ip, name) =>
-  `q:lock:${encodeURIComponent(ip)}|${encodeURIComponent(String(name || '').trim().toLowerCase())}`;
+/* ★ 锁按「账号」计，**不再把 IP 拼进键里**。
+ *   原因（2026-11-26 实测）：EdgeOne 的 x-forwarded-for 第一个地址是**边缘节点的
+ *   出口 IP**，同一个客户端的连续请求会在多个节点之间跳
+ *   （43.168.34.113 / 43.146.21.152 / 43.159.77.71 …），
+ *   键每次都变 → 失败计数被拆散 → 阈值 5 永远到不了 → **限流形同虚设**
+ *   （外部安全评估实测连错 6 次全部 401，一次没锁）。
+ *   ⇒ 账号级：同账号错 5 次 → 只锁这个账号 10 分钟（别的账号不受影响）。
+ *   ⇒ IP 级计数（30 次）保留作兜底，但 IP 在 EdgeOne 上不可靠，基本不触发。 */
+const qLock = (name) =>
+  `q:lock:acct:${encodeURIComponent(String(name || '').trim().toLowerCase())}`;
 const qLockIp = (ip) => `q:lockip:${encodeURIComponent(ip)}`;
 const Q_LOCK_ACCOUNT_MAX = 5;      /* 同账号连续错 5 次 → 锁 10 分钟 */
 const Q_LOCK_IP_MAX = 30;          /* 同 IP 跨账号错 30 次 → 锁 30 分钟 */
 const Q_REGISTER_PER_HOUR = 30;   /* 单台设备每小时最多注册多少个（见 handleQRegister） */
 const Q_REGISTER_PER_HOUR_GLOBAL = 500; /* 全站每小时注册上限（兜底，防换设备批量刷） */
+/* ★ 在线判定窗口：5 分钟（原值）。
+   2026-11-26 曾临时放宽到 40 分钟（配合把心跳拉到 30 分钟，为了省 EdgeOne 的
+   按调用计费配额）。现在后端搬到自建服务器、心跳恢复 60 秒 → 窗口回到 5 分钟。 */
 const Q_ONLINE_WINDOW_MIN = 5;
 
 function qSetCookie(tk, maxAge) {
@@ -1192,6 +1292,7 @@ async function qAiGradeShort(env, q, userAnswer) {
   const BACKOFF = [1500, 3500];
   let r = null;
   let lastStatus = 0;
+  let lastNetDetail = '';
   for (let attempt = 0; attempt <= BACKOFF.length; attempt++) {
     const ctrl = new AbortController();
     const timer = setTimeout(function () { ctrl.abort(); }, 25000);
@@ -1205,6 +1306,17 @@ async function qAiGradeShort(env, q, userAnswer) {
     } catch (e) {
       r = null;
       lastStatus = (e && e.name === 'AbortError') ? 'timeout' : 'neterr';
+      /* ★ EdgeOne 的 Cloud Functions「数据传输」配额超了，会在**出站链路**上直接拒，
+         报错形态是 fetch failed，cause 里带 OUTBOUND_RESTRICTED / egress quota。
+         不把这个特征挑出来的话，用户只会看到"网络异常"，
+         根本不知道是平台配额问题（跟题库、模型、答案都没关系）。 */
+      if (lastStatus === 'neterr') {
+        const cz = e && e.cause ? String(e.cause.message || e.cause) : '';
+        if (/egress|quota|OUTBOUND_RESTRICTED|PagesLimit/i.test(cz)) {
+          lastStatus = 'egress';
+          lastNetDetail = cz.slice(0, 160);
+        }
+      }
     }
     clearTimeout(timer);
     if (r && r.ok) break;
@@ -1233,6 +1345,10 @@ async function qAiGradeShort(env, q, userAnswer) {
         why = '判分超时，请人工判分';
       } else if (lastStatus === 'neterr') {
         why = '网络异常，请人工判分';
+      } else if (lastStatus === 'egress') {
+        why = '服务器出网被平台限制（EdgeOne Cloud Functions 出站配额已用满），'
+          + '不是题目或模型的问题 → 这道题请人工判分'
+          + (lastNetDetail ? '（' + lastNetDetail + '）' : '');
       } else {
         why = '模型返回 HTTP ' + lastStatus + (detail ? '：' + detail : '') + ' → 请人工判分';
       }
@@ -1301,6 +1417,332 @@ async function qNotify(env, name, type, title, body, link, who) {
   } catch (e) {
     /* 通知写失败就忽略 */
   }
+}
+
+/* ---------- 站外邮件（Resend） ----------
+   ★ 收件人只有「管理员 / 拥有者」，触发场景**只有一条**：普通用户交卷 → 待复核。
+     角色变更、封禁、密码重置、复核完成这些一律只走站内通知，不发邮件。
+   ★ 账号被撤销管理身份 / 被停用 / 被删除时，邮箱要同步清空 ——
+     不然人都不在了，管理员那边还在收他的考试提醒。 */
+const Q_MAIL_FROM_DEFAULT = '产品培训答题库 <no-reply@mail.droneerquestionbank.top>';
+const Q_MAIL_API = 'https://api.resend.com/emails';
+const Q_REVIEW_URL = 'https://droneerquestionbank.top/#/review';
+
+/* 邮箱格式校验 —— 只挡明显写错的，不做过度校验。 */
+function qValidEmail(s) {
+  const v = String(s || '').trim();
+  if (!v || v.length > 254) return false;
+  return /^[^\s@,;:<>()[\]\\"]+@[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$/.test(v);
+}
+
+/* 查某个账号的角色。查不到返回 ''（**不猜**）。 */
+async function qRoleOf(env, name) {
+  try {
+    const id = await env.KV.get(qName(name), 'json');
+    if (!id) return '';
+    const u = await env.KV.get(qUser(id), 'json');
+    if (!u) return '';
+    return u.role || 'user';
+  } catch (e) { return ''; }
+}
+
+/* 生成「有新的考试待复核」的邮件（主题 + 正文 + HTML 版）。
+   ★ 文案是用户 2026-11-25 定的版本，主题行带 AI 建议得分和整体可信度，别自己改。
+   ★ HTML 版与纯文本版**逐字一致**，只是排版不同 —— 纯文本邮件更容易被
+     收件方（QQ/163）判成垃圾，HTML 版带结构，进收件箱概率高不少。
+     两版共用同一份字段，不会走样。 */
+function qMailEsc(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+function qReviewMail(rec, low) {
+  const name = rec.name || '';
+  const board = rec.boardName || '';
+  const score = rec.finalScore, total = rec.totalScore;
+  const confTxt = (rec.confidence == null ? '—' : rec.confidence) + '%';
+  /* ★ AI 到底判了几道（未作答的题本地判 0，没过 AI）—— 文案要按实际说，
+     不能一句「AI 建议得分」就让人以为 AI 正常工作了。 */
+  const aiGraded = qAiGradedCount(rec);
+  const shortTotal = rec.shortCount || 0;
+  const blankShort = Math.max(0, shortTotal - aiGraded);
+  const hasAi = aiGraded > 0;
+  const subject = '【产品培训答题库】' + name + ' 提交了「' + board + '」考试，'
+    + (hasAi
+      ? ('AI 建议得分 ' + score + ' / ' + total + '（整体可信度 ' + confTxt + '），待复核')
+      : ('当前得分 ' + score + ' / ' + total + '（本次没有 AI 判分），待复核'));
+  const head = !hasAi
+    ? '有新的考试待复核（本次没有 AI 判分）'
+    : (low
+      ? '这场考试的 AI 判分可信度偏低（' + confTxt + '），建议优先复核。'
+      : '有新的考试待复核');
+  /* 字段表：纯文本和 HTML 都从这里生成，保证两版一致 */
+  const rows = [
+    ['考生', name],
+    ['考试', board],
+  ];
+  if (hasAi) {
+    rows.push(['AI 建议得分', score + ' / ' + total]);
+    rows.push(['整体可信度', confTxt]);
+    if (shortTotal) {
+      rows.push(['其中简答题', shortTotal + ' 道由 AI 判定'
+        + (blankShort ? '（' + blankShort + ' 道未作答，按 0 分计）' : '') + '，建议逐题复核']);
+    }
+  } else {
+    rows.push(['当前得分', score + ' / ' + total + '（只包含选择题和填空题）']);
+    rows.push(['AI 判分', '本次没有 AI 判分：' + (shortTotal || 0) + ' 道简答题未作答，按 0 分计']);
+    rows.push(['整体可信度', '不适用（本次没有 AI 判分题）']);
+  }
+  rows.push(['提交时间', qFmtClock(rec.at) || '—']);
+  /* ★ 2026-11-26：中途退出的次数也写进邮件字段表（退 1 次写 1 次）。 */
+  const exitsN = Number(rec.exits) || 0;
+  if (exitsN > 0) {
+    rows.push(['中途退出', exitsN + ' 次（用时已锁定）']);
+  }
+  const tail = [
+    hasAi
+      ? 'AI 给的是初步建议，最终成绩以管理员人工复核为准。'
+      : '这次没有 AI 参与判分，得分只包含选择题和填空题，最终成绩以管理员人工复核为准。',
+    '请登录答题库处理：',
+    Q_REVIEW_URL,
+    '—— 产品培训答题库',
+  ];
+
+  const text = [head, '']
+    .concat(rows.map(r => r[0] + '：' + r[1]))
+    .concat(['']).concat(tail).join('\n');
+
+  const TH = 'padding:6px 14px 6px 0;color:#8A93A3;font-size:13px;white-space:nowrap;vertical-align:top;';
+  const TD = 'padding:6px 0;color:#1B1F27;font-size:14px;';
+  const html = '<div style="font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',Roboto,\'Helvetica Neue\',Arial,\'PingFang SC\',\'Microsoft YaHei\',sans-serif;font-size:14px;color:#1B1F27;line-height:1.7;max-width:560px">'
+    + '<p style="margin:0 0 14px;font-size:17px;font-weight:600;color:#1B1F27">' + qMailEsc(head) + '</p>'
+    + '<table style="border-collapse:collapse;margin:0 0 18px">'
+    + rows.map(r => '<tr><td style="' + TH + '">' + qMailEsc(r[0]) + '</td><td style="' + TD + '">' + qMailEsc(r[1]) + '</td></tr>').join('')
+    + '</table>'
+    + '<p style="margin:0 0 6px">' + qMailEsc(tail[0]) + '</p>'
+    + '<p style="margin:0 0 6px">' + qMailEsc(tail[1]) + '<br>'
+    + '<a href="' + qMailEsc(Q_REVIEW_URL) + '" style="color:#2C62D9;text-decoration:none">' + qMailEsc(Q_REVIEW_URL) + '</a></p>'
+    + '<p style="margin:18px 0 0;color:#8A93A3;font-size:13px">' + qMailEsc(tail[3]) + '</p>'
+    + '</div>';
+
+  return { subject: subject, text: text, html: html };
+}
+
+/* 生成「收通知邮件已关闭」的邮件。
+   ★ 取消绑定时**也要发一封** —— 让本人知道"以后不会再收到邮件了"，
+     并**写明关闭原因**（本人取消 / 管理员身份被取消 / 账号被停用 / 账号被删除）
+     和**操作人**是谁（别人操作时必须让人知道）。
+   reason：关闭原因（一句人话）
+   operator：操作人账号名
+   selfOperated：true = 本人自己点的（本人取消 / 本人删自己的号） */
+function qUnbindMail(accountName, email, at, reason, operator, selfOperated) {
+  const subject = '【产品培训答题库】收通知邮件已关闭';
+  const rows = [
+    ['账号', accountName || ''],
+    ['原绑定邮箱', email || ''],
+    ['关闭时间', qFmtClock(at) || '—'],
+    ['关闭原因', reason || ''],
+  ];
+  if (!selfOperated && operator) rows.push(['操作人', operator]);
+  const tail = [
+    '从现在起，答题库不会再往这个邮箱发送考试待复核的邮件提醒。',
+    '站内通知不受影响 —— 你仍然能在答题库里看到通知。',
+    selfOperated
+      ? '以后想重新开启，回到答题库 → 管理后台 → 通知设置 填一次邮箱就行：'
+      : '如果这不是你本人的操作，请联系拥有者处理。',
+    'https://droneerquestionbank.top/#/admin',
+    '—— 产品培训答题库',
+  ];
+  const text = ['收通知邮件已关闭', '']
+    .concat(rows.map(r => r[0] + '：' + r[1]))
+    .concat(['']).concat(tail).join('\n');
+
+  const TH = 'padding:6px 14px 6px 0;color:#8A93A3;font-size:13px;white-space:nowrap;vertical-align:top;';
+  const TD = 'padding:6px 0;color:#1B1F27;font-size:14px;';
+  const html = '<div style="font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',Roboto,\'Helvetica Neue\',Arial,\'PingFang SC\',\'Microsoft YaHei\',sans-serif;font-size:14px;color:#1B1F27;line-height:1.7;max-width:560px">'
+    + '<p style="margin:0 0 14px;font-size:17px;font-weight:600;color:#1B1F27">收通知邮件已关闭</p>'
+    + '<table style="border-collapse:collapse;margin:0 0 18px">'
+    + rows.map(r => '<tr><td style="' + TH + '">' + qMailEsc(r[0]) + '</td><td style="' + TD + '">' + qMailEsc(r[1]) + '</td></tr>').join('')
+    + '</table>'
+    + '<p style="margin:0 0 6px">' + qMailEsc(tail[0]) + '</p>'
+    + '<p style="margin:0 0 6px">' + qMailEsc(tail[1]) + '</p>'
+    + '<p style="margin:0 0 6px">' + qMailEsc(tail[2])
+    + (selfOperated ? '<br><a href="' + qMailEsc(tail[3]) + '" style="color:#2C62D9;text-decoration:none">' + qMailEsc(tail[3]) + '</a>' : '')
+    + '</p>'
+    + '<p style="margin:18px 0 0;color:#8A93A3;font-size:13px">' + qMailEsc(tail[4]) + '</p>'
+    + '</div>';
+
+  return { subject: subject, text: text, html: html };
+}
+
+/* ★ 这场卷子里，简答题里 **AI 真正判了几道**。
+   - 未作答的题：core.js 本地直接判 0 分（graded:false），**根本没经过 AI**；
+   - AI 没判出来的（pending）：也不算判了。
+   ★ 通知文案必须按这个口径写 ——
+     2026-11-26 用户指出：通知里写着「AI 建议得分 2 / 122，整体可信度 100%，
+     10 道简答题由 AI 判定」，但那 10 道全是「未作答」，AI 一道都没参与。
+     不说实话会让人以为 AI 正常工作、还给出了可信度。 */
+function qAiGradedCount(rec) {
+  const aiMap = (rec && rec.ai && typeof rec.ai === 'object') ? rec.ai : {};
+  let n = 0;
+  for (const k of Object.keys(aiMap)) {
+    const g = aiMap[k];
+    if (!g || g.pending) continue;
+    if (g.graded === false) continue;      /* 未作答：本地判 0，没过 AI */
+    n++;
+  }
+  return n;
+}
+
+/* 生成「收通知邮箱已绑定成功」的确认邮件。
+   ★ 这封信的作用不只是"告诉你成功了" —— 它顺便**验证这个邮箱真的能收到**：
+     被 Resend 抑制、进了垃圾箱、发信服务报错，都会在这封信上暴露出来。
+     所以文案里特意提示"如果进了垃圾箱就把发件人加白名单"。 */
+function qBindMail(accountName, email, at) {
+  const subject = '【产品培训答题库】收通知邮箱已绑定成功';
+  const rows = [
+    ['账号', accountName || ''],
+    ['绑定邮箱', email || ''],
+    ['绑定时间', qFmtClock(at) || '—'],
+  ];
+  const tail = [
+    '从现在起，有普通用户提交考试需要复核时，答题库会同时给你发一封邮件提醒。',
+    '站内通知照常送达，邮件是额外的提醒；「测试」账号交卷的提醒不发邮件。',
+    '以后想换邮箱或取消提醒，回到答题库 → 管理后台 → 通知设置 就能改：',
+    'https://droneerquestionbank.top/#/admin',
+    '如果这封邮件进了垃圾箱，请把发件人 no-reply@mail.droneerquestionbank.top 加进白名单。',
+    '—— 产品培训答题库',
+  ];
+  const text = ['收通知邮箱已绑定成功', '']
+    .concat(rows.map(r => r[0] + '：' + r[1]))
+    .concat(['']).concat(tail).join('\n');
+
+  const TH = 'padding:6px 14px 6px 0;color:#8A93A3;font-size:13px;white-space:nowrap;vertical-align:top;';
+  const TD = 'padding:6px 0;color:#1B1F27;font-size:14px;';
+  const html = '<div style="font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',Roboto,\'Helvetica Neue\',Arial,\'PingFang SC\',\'Microsoft YaHei\',sans-serif;font-size:14px;color:#1B1F27;line-height:1.7;max-width:560px">'
+    + '<p style="margin:0 0 14px;font-size:17px;font-weight:600;color:#1B1F27">收通知邮箱已绑定成功</p>'
+    + '<table style="border-collapse:collapse;margin:0 0 18px">'
+    + rows.map(r => '<tr><td style="' + TH + '">' + qMailEsc(r[0]) + '</td><td style="' + TD + '">' + qMailEsc(r[1]) + '</td></tr>').join('')
+    + '</table>'
+    + '<p style="margin:0 0 6px">' + qMailEsc(tail[0]) + '</p>'
+    + '<p style="margin:0 0 6px">' + qMailEsc(tail[1]) + '</p>'
+    + '<p style="margin:0 0 6px">' + qMailEsc(tail[2]) + '<br>'
+    + '<a href="' + qMailEsc(tail[3]) + '" style="color:#2C62D9;text-decoration:none">' + qMailEsc(tail[3]) + '</a></p>'
+    + '<p style="margin:0 0 6px;color:#8A93A3;font-size:13px">' + qMailEsc(tail[4]) + '</p>'
+    + '<p style="margin:18px 0 0;color:#8A93A3;font-size:13px">' + qMailEsc(tail[5]) + '</p>'
+    + '</div>';
+
+  return { subject: subject, text: text, html: html };
+}
+
+/* 给**一个**地址发一封邮件。返回 { sent, error }，**不抛异常**。
+   ★ 被 Resend 抑制的地址在这里直接拦掉 —— 发过去也是白发
+     （API 返 200 但邮件根本不投递，还不给退信）。 */
+async function qSendMail(env, to, mail) {
+  try {
+    const key = String((env && env.RESEND_API_KEY) || '').trim();
+    if (!key) return { sent: false, error: '服务端未配置邮件服务' };
+    const addr = String(to || '').trim();
+    if (!qValidEmail(addr)) return { sent: false, error: '邮箱格式不对' };
+    const suppressed = await qResendSuppressed(env);
+    if (suppressed.indexOf(addr.toLowerCase()) >= 0) {
+      return { sent: false, error: '该邮箱在 Resend 抑制名单里，邮件发不出去' };
+    }
+    const from = String((env && env.RESEND_FROM) || '').trim() || Q_MAIL_FROM_DEFAULT;
+    const res = await fetch(Q_MAIL_API, {
+      method: 'POST',
+      headers: { 'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from: from, to: [addr], subject: mail.subject, text: mail.text, html: mail.html }),
+    });
+    if (!res.ok) {
+      const detail = String(await res.text()).slice(0, 300);
+      console.log('[mail] 发送失败 ' + res.status + ' ' + detail);
+      return { sent: false, error: '邮件服务返回 ' + res.status };
+    }
+    console.log('[mail] 已发送 → ' + addr + '（' + mail.subject + '）');
+    return { sent: true, error: '' };
+  } catch (e) {
+    console.log('[mail] 发送异常：' + String((e && e.message) || e));
+    return { sent: false, error: String((e && e.message) || e) };
+  }
+}
+
+/* 把邮件发给所有「填了邮箱的管理员 / 拥有者」。
+   ★ 整个函数自带 try/catch：邮件发不出去**绝不能**影响判分主流程。 */
+async function qMailAdmins(env, mail) {
+  try {
+    const key = String((env && env.RESEND_API_KEY) || '').trim();
+    if (!key) { console.log('[mail] 未配置 RESEND_API_KEY，跳过站外邮件'); return { skipped: true }; }
+    const list = await env.KV.list({ prefix: 'q:user:' });
+    const targets = [];
+    for (const k of list.keys) {
+      const u = await env.KV.get(k.name, 'json');
+      if (!u || u.enabled === false) continue;
+      if (u.role !== 'admin' && u.role !== 'owner') continue;
+      if (!qValidEmail(u.email)) continue;
+      targets.push(String(u.email).trim());
+    }
+    if (!targets.length) { console.log('[mail] 没有管理员填邮箱，跳过'); return { sent: 0, targets: 0 }; }
+    /* ★ 被 Resend 抑制的地址直接跳过 —— 发过去也是白发（API 返 200 但不投递） */
+    const suppressed = await qResendSuppressed(env);
+    const live = targets.filter(t => suppressed.indexOf(t.toLowerCase()) < 0);
+    if (suppressed.length) {
+      console.log('[mail] 抑制名单：' + suppressed.join(', ') + '（这些地址发不出去）');
+    }
+    if (!live.length) { console.log('[mail] 收件人全被抑制，跳过'); return { sent: 0, targets: targets.length, suppressed: suppressed.length }; }
+    let sent = 0, failed = 0;
+    for (const to of live) {
+      const r = await qSendMail(env, to, mail);
+      if (r.sent) sent++; else failed++;
+    }
+    console.log('[mail] 发送完成：成功 ' + sent + ' 失败 ' + failed);
+    return { sent: sent, failed: failed, targets: targets.length };
+  } catch (e) {
+    console.log('[mail] 邮件流程异常（不影响判分）：' + String((e && e.message) || e));
+    return { error: String((e && e.message) || e) };
+  }
+}
+
+/* 查 Resend 的**抑制名单**。
+   ★ 为什么必须有这个：收件人一旦进了抑制名单，Resend 的 API **照样返回 200**，
+     但邮件根本不会投递（last_event = suppressed），也没有退信。
+     不主动查的话，管理员会以为「邮件发出去了」，其实一封都没到。
+     （2026-11-25 实测：2238717434@qq.com 早在 10-08 就被手动加进抑制名单，
+      站点一直"发成功"，用户却一封都没收到。） */
+let _qSuppCache = { at: 0, list: null };
+async function qResendSuppressed(env) {
+  const key = String((env && env.RESEND_API_KEY) || '').trim();
+  if (!key) return [];
+  const now = Date.now();
+  if (_qSuppCache.list && (now - _qSuppCache.at) < 600000) return _qSuppCache.list;
+  try {
+    const res = await fetch('https://api.resend.com/suppressions', { headers: { 'Authorization': 'Bearer ' + key } });
+    if (!res.ok) return [];
+    const j = await res.json();
+    const list = Array.isArray(j && j.data) ? j.data : [];
+    const emails = list.map(x => String((x && x.email) || '').toLowerCase()).filter(Boolean);
+    _qSuppCache = { at: now, list: emails };
+    return emails;
+  } catch (e) { return []; }
+}
+
+/* 查 Resend 账号里已用的发件域名（管理后台显示「发件域名 1/3」用）。
+   ★ 查不到就返回 null，前端显示「未配置」——**不要瞎编数字**。 */
+let _qDomainCache = { at: 0, data: null };
+async function qResendDomains(env) {
+  const key = String((env && env.RESEND_API_KEY) || '').trim();
+  if (!key) return null;
+  const now = Date.now();
+  if (_qDomainCache.data && (now - _qDomainCache.at) < 600000) return _qDomainCache.data;
+  try {
+    const res = await fetch('https://api.resend.com/domains', { headers: { 'Authorization': 'Bearer ' + key } });
+    if (!res.ok) return null;
+    const j = await res.json();
+    const list = Array.isArray(j && j.data) ? j.data : [];
+    const out = { used: list.length, limit: 3, items: list.map(d => ({ name: d.name, status: d.status })) };
+    _qDomainCache = { at: now, data: out };
+    return out;
+  } catch (e) { return null; }
 }
 
 /* 把时间戳格式成「11-24 16:02」这种能直接塞进通知正文的样子。
@@ -1408,6 +1850,138 @@ async function qLoadQbank(env) {
     return null;
   } catch (e) { return null; }
 }
+/* ---------- 题目快照（省 EdgeOne 出站配额的关键） ----------
+   ★ 为什么要有这个：
+     以前每次需要题目，都从 Blob 重拉**整份题库**（gzip 分块，~2.4 MB）。
+     EdgeOne Cloud Functions 实例不常驻 → core.js 里那个 300 秒的进程内缓存
+     几乎不命中 → **判一道题拉一次**，一场 10 道简答题 = 11 次 ≈ 26 MB。
+     30 天下来 Cloud Functions 数据传输冲到 8 GB，超过免费版 5 GB 配额 →
+     平台在出站链路上直接掐（OUTBOUND_RESTRICTED），AI 判分和站外邮件全废。
+   ★ 怎么解决：
+     交卷时把「这道卷子用到的题目」压缩后写进考试记录（q:sub:<id>），
+     之后判一题 / 结算 / 复核 / 错题回看都只读这条记录（几十 KB），
+     不再拉整份题库。一场考试从 11 次降到 1 次。
+   ★ 老记录没有快照 → 自动回退去读题库，行为完全不变。 */
+const Q_SNAP_V = 1;
+async function qMakeSnap(items, qb) {
+  const arr = items.map(function (it) {
+    const q = it.q || {};
+    return {
+      id: q.id, b: it.boardId, t: q.type, s: it.score,
+      /* ★ 板块显示名也存进来（系列考试里每道题要标「XX产品·YY板块」）——
+         这样复核页/明细页不用再拉题库算名字。 */
+      l: qb ? qBoardLabel(qb, qFindBoard(qb, it.boardId)) : '',
+      q: {
+        id: q.id, no: q.no, type: q.type, category: q.category, stem: q.stem,
+        options: q.options, blanks: q.blanks, blankCount: q.blankCount,
+        answer: q.answer, answerText: q.answerText, explanation: q.explanation,
+        points: q.points, reference: q.reference, score: q.score,
+        source: q.source, seq: q.seq
+      }
+    };
+  });
+  try {
+    return { v: Q_SNAP_V, e: 'gz64', d: await qGzipB64(JSON.stringify(arr)) };
+  } catch (e) {
+    return { v: Q_SNAP_V, e: 'raw', d: JSON.stringify(arr) };
+  }
+}
+async function qReadSnap(rec) {
+  if (!rec || !rec.snap) return null;
+  const s = rec.snap;
+  try {
+    const txt = (s.e === 'raw') ? String(s.d) : await qGunzipB64(String(s.d));
+    const arr = JSON.parse(txt);
+    if (Array.isArray(arr) && arr.length) return arr;
+  } catch (e) { /* 快照坏了 → 回退读题库 */ }
+  return null;
+}
+/* ★ 取一份卷子的题目清单：**优先用快照**，老记录才回退去拉整份题库。
+   返回 [{ q, score, boardId, id, type }]，跟老的 qRecItems 形状一致。 */
+async function qPaperItems(env, rec) {
+  const snap = await qReadSnap(rec);
+  if (snap) {
+    return snap.map(function (it) {
+      return { q: it.q, score: it.s, boardId: it.b, id: it.id, type: it.t, label: it.l || '' };
+    });
+  }
+  const qb = await qLoadQbank(env);
+  if (!qb) return null;
+  return qRecItems(rec, qb).map(function (it) {
+    return {
+      q: it.q, score: it.score, boardId: it.boardId, id: it.q.id, type: it.q.type,
+      label: qBoardLabel(qb, qFindBoard(qb, it.boardId)),
+    };
+  });
+}
+
+/* ---------- 账号 → 考试记录 的索引 ----------
+   key = q:subof:<账号名>:<subId> → subId
+   ★ 为什么要有这个：
+     删账号时必须**连带删掉他的考试记录**。不删的话，待复核列表里会留下一堆
+     「账号已不存在」的幽灵记录 —— 管理员点进去能改分，但成绩写不回任何人
+     （账号都没了），纯垃圾。
+     而 q:sub:<subId> 的 key 里没有账号名，只能靠这个索引**按前缀找**，
+     不用把每条记录的内容都读一遍。 */
+const Q_SUBOF = 'q:subof:';
+function qSubOfKey(name, subId) {
+  return Q_SUBOF + encodeURIComponent(String(name || '')) + ':' + subId;
+}
+
+/* 找出某个账号名下的全部考试记录 id。
+   优先走索引；老数据没有索引时全量扫一遍 q:sub: 兜底。
+   ★★ 2026-11-26 修（删账号没连带删掉考试记录，用户 2026-11-26 23:00 反馈）：
+      原来写的是 `String(k).slice(pre.length)` ——
+      ★ **k 是 {name:"..."} 对象，不是字符串**（自建服务器适配层 list() 返回的就是对象），
+        `String(k)` → "[object Object]" → slice 出来是**空串**！
+      ⇒ qSubsOfName 返回一堆空 id → qDeleteSub 删的是 "q:sub:"（空 id），
+        真正的 q:sub:<id> 一条都没删掉，但接口照样回 ok → 用户看着「删了但还在」。
+      ★ 正确写法：取 k.name（适配层给的字符串名），并兼容 k 本身就是字符串的情况。 */
+async function qSubsOfName(env, name) {
+  const out = [];
+  const pre = Q_SUBOF + encodeURIComponent(String(name || '')) + ':';
+  /* ★ 统一取出 key 的字符串名：k 可能是 {name:...} 也可能直接是字符串 */
+  const keyName = (k) => (k && typeof k === 'object') ? String(k.name || '') : String(k || '');
+  try {
+    const l = await env.KV.list({ prefix: pre });
+    (l.keys || []).forEach(function (k) {
+      const nm = keyName(k);
+      if (nm.indexOf(pre) === 0) out.push(nm.slice(pre.length));
+    });
+  } catch (e) { /* 索引读不到就往下走兜底 */ }
+  if (out.length) return out;
+  /* 兜底：老数据没有索引 → 扫全量（删除账号是低频操作，可接受） */
+  try {
+    const l = await env.KV.list({ prefix: 'q:sub:' });
+    for (const k of (l.keys || [])) {
+      const r = await env.KV.get(k.name, 'json');
+      if (r && r.name === name) out.push(String(k.name).slice('q:sub:'.length));
+    }
+  } catch (e) { /* 扫不到就只删账号 */ }
+  return out;
+}
+
+/* 把一条考试记录连同它的 AI 判定、索引一起删干净 */
+async function qDeleteSub(env, subId, name) {
+  /* ★ 2026-11-26：这里原本有"删 AI 判定"和"删明细"两段，第一段整块包在 try 里。
+     ★ 第一段抛错（服务器上 SNAPSHOT=off → qPaperItems 要去拉整份题库，可能超时/抛错）
+       虽然被 catch 住了，但**后面的删明细照样会执行**（catch 之后继续往下走），
+       所以不是这里的问题 —— 这里只是加个独立 try，保证 AI 缓存删不掉也不影响删明细。 */
+  try {
+    const r = await env.KV.get('q:sub:' + subId, 'json');
+    if (r) {
+      let items = null;
+      try { items = await qPaperItems(env, r); } catch (e) { items = null; }
+      const qids = items ? items.map(function (it) { return it.q.id; }) : [];
+      await Promise.all(qids.map(function (qid) {
+        return env.KV.delete(qAiKey(subId, qid)).catch(function () { });
+      }));
+    }
+  } catch (e) { /* 单条失败不影响删账号 */ }
+  await env.KV.delete('q:sub:' + subId).catch(function () { });
+  if (name) await env.KV.delete(qSubOfKey(name, subId)).catch(function () { });
+}
+
 function qFindBoard(qb, boardId) {
   if (!qb) return null;
   for (const b of qb.boards) if (b.id === boardId) return b;
@@ -1443,13 +2017,22 @@ function qShuffle(a) {
   }
   return r;
 }
+/* 系列显示名 → 统一加「产品」二字：
+   「开源系统」→「开源系统产品」
+   「道通系列产品」→ 名字里**已经带「产品」**，不要再拼一次
+   （否则显示成「道通系列产品产品·XAJ…」，重复了）。 */
+function qSeriesLabel(series) {
+  if (!series) return '';
+  const n = String(series.name || '');
+  return /产品$/.test(n) ? n : n + '产品';
+}
 /* 显示用名：系列里的板块显示成「<系列名>产品·<板块名>」
    例：开源系统产品·V6X飞控控制器（用户 2026-11-24 明确要求这个写法） */
 function qBoardLabel(qb, board) {
   if (!board) return '';
   const s = board.series ? qFindSeries(qb, board.series) : null;
   if (!s) return board.name;
-  return s.name + '产品·' + board.name;
+  return qSeriesLabel(s) + '·' + board.name;
 }
 /* ★ 组一份系列考试卷：跨系列里所有板块，按题型各抽 N 道（题量/分值来自系列配置）。
    每道题记 id / boardId / type / score —— score 用**系列配置的分值**，不是板块原分值。 */
@@ -1507,11 +2090,18 @@ function qRecItems(rec, qb) {
    ★ 为什么组卷放服务器：组卷规则（各抽多少道、总分多少）是**考试规则**，
      前端组 = 前端决定考什么；服务器组 → 规则在服务器，前端只照着渲染。
    卷子先落 KV（q:paper:<id>，3 小时过期），交卷时带 paperId 回来。 */
+/* ★ 系列综合考试开关。
+   ★ 2026-11-27 因「题库要改」暂时关闭；★ 2026-11-28 题库改完 → **已重新打开**。
+   ★ 以后再要临时关闭：把 false 改成 true / true 改成 false（前端 quiz.js 里同名常量也要一起改）。 */
+const SERIES_EXAM_ENABLED = true;
+
 async function handleQPaper(req, env) {
   const bad = assertSameOrigin(req, env);
   if (bad) return bad;
   const sess = await getQuizSession(req, env);
   if (!sess) return fail('登录已失效，请重新登录', 401);
+  /* ★ 暂未开启 → 直接拒绝组卷（前端也拦了，这里是双保险） */
+  if (!SERIES_EXAM_ENABLED) return fail('该功能暂未开启', 403);
   let b;
   try { b = await qReadBody(req); } catch (e) { return fail('请求体不是合法 JSON'); }
   const qb = await qLoadQbank(env);
@@ -1529,7 +2119,7 @@ async function handleQPaper(req, env) {
     ok: true, paperId: paperId, items: paper.items, total: paper.total,
     minutes: paper.minutes,
     totalScore: Number((series.exam || {}).totalScore) || paper.total,
-    name: series.name + '产品·系列综合考试'
+    name: qSeriesLabel(series) + '·系列综合考试'
   });
 }
 
@@ -1546,6 +2136,9 @@ async function handleQSubmit(req, env) {
   const paperId = String(b.paperId || '').trim();
   const answers = (b.answers && typeof b.answers === 'object') ? b.answers : {};
   const usedMs = Math.max(0, Number(b.usedMs) || 0);
+  /* ★ 2026-11-26 用户要求：考试中途退出要**体现在交卷记录里**（退 1 次写 1 次）。
+     前端在退出时把次数攒起来，交卷时一起带上来。 */
+  const exits = Math.max(0, Math.min(99, Number(b.exits) || 0));
 
   const qb = await qLoadQbank(env);
   if (!qb) return fail('题库尚未同步到服务器，请联系管理员', 503);
@@ -1658,7 +2251,7 @@ async function handleQSubmit(req, env) {
   /* 显示名：系列里的板块 → 「开源系统产品·V6X飞控控制器」（用户 2026-11-24 指定的写法） */
   const series = paper ? qFindSeries(qb, paper.series) : null;
   const boardName = paper
-    ? (series ? (series.name + '产品·系列综合考试') : '系列综合考试')
+    ? (series ? (qSeriesLabel(series) + '·系列综合考试') : '系列综合考试')
     : qBoardLabel(qb, board);
   const rec = {
     id: subId, name: sess.name,
@@ -1666,12 +2259,24 @@ async function handleQSubmit(req, env) {
     boardName: boardName,
     at: Date.now(), usedMs: usedMs, totalScore: totalScore,
     answers: answers, auto: auto, ai: {},
+    /* ★ 2026-11-26：中途退出次数（退 1 次写 1 次） */
+    exits: exits,
     /* ★ 系列考试：把卷子存进记录，后面汇总/明细/复核都按它来 */
     paper: paper ? paper.items : null,
     status: needGrade.length ? 'grading' : 'pending_review',
     finalScore: null, confidence: null
   };
+  /* ★★ 把「这道卷子用到的题目」快照进记录 —— 省 EdgeOne 出站配额的关键。
+     有了它，判一题/结算/复核都只读这条记录（几十 KB），
+     不再每题去 Blob 重拉整份题库（~2.4 MB）。详见 qMakeSnap 的注释。
+     ★★ 但**自建服务器上要关掉**（env.SNAPSHOT='off'）：
+        Deno KV 单个值上限 64 KB，而一场考试 70+ 道题的快照（题干+选项+解析+得分点）
+        压缩后仍有几十 KB，加上记录本身 → **超限直接 500**。
+        服务器上读题库是本地 SQLite（微秒级，还命中进程内缓存），不心疼出站。 */
+  rec.snap = (env.SNAPSHOT === 'off') ? null : await qMakeSnap(items, qb);
   await env.KV.put('q:sub:' + subId, JSON.stringify(rec));
+  /* ★ 写「账号 → 考试记录」索引：以后删账号时能连带删干净他的考试记录 */
+  await env.KV.put(qSubOfKey(rec.name, subId), subId);
   if (paper) { try { await env.KV.delete('q:paper:' + paper.id); } catch (e) { /* 用完即删 */ } }
 
   if (!needGrade.length) {
@@ -1688,7 +2293,23 @@ async function handleQSubmit(req, env) {
   });
 }
 
-/* POST /api/q/grade-one —— 判一道简答题（前端并行调 N 次，每次请求都短） */
+/* ★ 判一题的核心逻辑：**只写独立 key** q:ai:<subId>:<qid>。
+   ★ 为什么抽出来：批量判分要**并发**跑很多题，而 rec.ai / rec.pendingAi
+     都记在 rec 这**一条**记录上 —— 并发改它必然互相覆盖（后写的抹掉先写的）。
+     所以每题只写自己那个独立 key，最后由批量接口统一汇总一次。
+     （这个坑 2026-11-23 踩过一次，才改成独立 key。）
+   ★ items 复用一次取好的题目清单（快照），不用每题再取一遍。 */
+async function qGradeOneCore(env, rec, items, qid) {
+  let q = null;
+  for (const it of items) { if (it.q.id === qid) { q = it.q; break; } }
+  if (!q) return { qid: qid, g: null, err: '题目不存在' };
+  const raw = rec.answers ? rec.answers[qid] : '';
+  const g = await qAiGradeShort(env, q, raw);
+  await env.KV.put(qAiKey(rec.id, qid), JSON.stringify(g));
+  return { qid: qid, g: g, err: '' };
+}
+
+/* POST /api/q/grade-one —— 判一道简答题（老接口，保留兼容） */
 async function handleQGradeOne(req, env) {
   const bad = assertSameOrigin(req, env);
   if (bad) return bad;
@@ -1703,21 +2324,14 @@ async function handleQGradeOne(req, env) {
   if (!rec) return fail('考试记录不存在', 404);
   if (rec.name !== sess.name) return fail('只能判自己的卷', 403);
 
-  const qb = await qLoadQbank(env);
-  const board = qFindBoard(qb, rec.board);
-  /* ★ 系列考试：题在 rec.paper 里（跨多个板块），rec.board 是系列 id → 板块查不到，
-     得按卷子清单找题，否则 grade-one 会报「题目不存在」。 */
-  let q = qFindQ(board, qid);
-  if (!q) {
-    const items = qRecItems(rec, qb);
-    for (const it of items) { if (it.q.id === qid) { q = it.q; break; } }
-  }
-  if (!q) return fail('题目不存在', 404);
+  /* ★ 取题：优先用**交卷时写下的快照**（几十 KB），老记录才回退去拉整份题库。
+     —— 以前这里是「每判一题拉一次 2.4MB 题库」，一场考试 11 次，配额直接爆。 */
+  const items = await qPaperItems(env, rec);
+  if (!items || !items.length) return fail('题目不存在', 404);
 
-  const raw = rec.answers ? rec.answers[qid] : '';
-  const g = await qAiGradeShort(env, q, raw);
-  /* ★ 写独立 key（并发安全） */
-  await env.KV.put(qAiKey(subId, qid), JSON.stringify(g));
+  const r = await qGradeOneCore(env, rec, items, qid);
+  if (r.err) return fail(r.err, 404);
+  const g = r.g;
   /* 考试记录里也同步一份（调试/兜底用；不再作为唯一真源） */
   rec.ai = rec.ai || {};
   rec.ai[qid] = g;
@@ -1731,6 +2345,93 @@ async function handleQGradeOne(req, env) {
   }
   await env.KV.put('q:sub:' + subId, JSON.stringify(rec));
   return json({ ok: true, qid: qid, result: g });
+}
+
+/* POST /api/q/grade-many —— 一次判完这张卷的所有简答题（2026-11-26 加）
+   ★ 为什么加这个：
+     EdgeOne 免费版 Cloud Functions 的「数据传输」配额是**按函数调用次数**算的
+     （实测每次调用约 2.3 MB 固定开销，与业务代码无关 —— 应用层全部加起来才 127 KB）。
+     原来前端对每道简答题各调一次 /grade-one → 一场考试 12 次调用 ≈ 28.8 MB；
+     改成一次 grade-many 判完所有题 → 一场只有 3 次调用 ≈ 7.2 MB（**-75%**）。
+     ★ key 仍然只在服务端，分数仍由服务端算，**没有任何安全性损失**。
+       （「把 AI 判分搬到前端」也能降到 2 次调用，但要把 MiniMax key 下发到浏览器、
+        而且分数改成前端说了算 —— 收益只多 8%，代价大得多，不划算。）
+   ★ 并发 4 路（和重判 qRetryOne 一致）。
+     每题只写自己的独立 key q:ai:<subId>:<qid>，互不覆盖；
+     rec.ai / rec.pendingAi 在**最后统一汇总一次**。
+   ★ 超时保护：整轮有总预算（90 秒），超了没判完的题标 pending，
+     留给 5 小时后的自动重判 —— 宁可等重判，也不能让函数被硬掐（掐了结果就丢了）。 */
+async function handleQGradeMany(req, env) {
+  const bad = assertSameOrigin(req, env);
+  if (bad) return bad;
+  const sess = await getQuizSession(req, env);
+  if (!sess) return fail('登录已失效，请重新登录', 401);
+
+  let b;
+  try { b = await qReadBody(req); } catch (e) { return fail('请求体不是合法 JSON'); }
+  const subId = String(b.subId || '').trim();
+  const rec = await env.KV.get('q:sub:' + subId, 'json');
+  if (!rec) return fail('考试记录不存在', 404);
+  if (rec.name !== sess.name) return fail('只能判自己的卷', 403);
+
+  const items = await qPaperItems(env, rec);
+  if (!items || !items.length) return fail('题目不存在', 404);
+
+  /* 要判哪些题：body 给了 qids 就按给的，没给就判这张卷所有简答题 */
+  const shortIds = items.filter(function (it) { return it.q && it.q.type === 'short'; })
+    .map(function (it) { return it.q.id; });
+  let qids = Array.isArray(b.qids) ? b.qids.map(function (x) { return String(x); }) : shortIds.slice();
+  qids = qids.filter(function (x) { return shortIds.indexOf(x) >= 0; });
+  if (!qids.length) return json({ ok: true, subId: subId, done: 0, remain: 0, graded: [], pending: [] });
+
+  /* ★ 并发 2 路（和前端原来逐题判时一样 —— 模型端点会限流 429，别打爆它）。
+     ★ 整轮预算 80 秒：函数本身最长 120 秒，留 40 秒给冷启动和收尾。
+       超了没判完的题标 pending，留给 5 小时后的自动重判 ——
+       宁可等重判，也不能让函数被硬掐（掐了结果就丢了）。 */
+  const CONC = 2;
+  const BUDGET_MS = 80000;
+  const t0 = Date.now();
+  const results = [];
+  const still = [];
+  let cursor = 0;
+  const worker = async function () {
+    for (;;) {
+      const i = cursor++;
+      if (i >= qids.length) return;
+      if (Date.now() - t0 > BUDGET_MS) { still.push(qids[i]); continue; }
+      const r = await qGradeOneCore(env, rec, items, qids[i]);
+      if (r.err || !r.g) { still.push(qids[i]); continue; }
+      results.push(r);
+    }
+  };
+  await Promise.all([worker(), worker(), worker(), worker()]);
+
+  /* ★ 统一汇总：并发期间每题只写自己的独立 key，这里才动 rec（只动一次，不会互相覆盖） */
+  rec.ai = rec.ai || {};
+  rec.pendingAi = Array.isArray(rec.pendingAi) ? rec.pendingAi : [];
+  for (const r of results) {
+    const g = r.g;
+    rec.ai[r.qid] = g;
+    if (g.pending) {
+      if (rec.pendingAi.indexOf(r.qid) < 0) rec.pendingAi.push(r.qid);
+    } else {
+      rec.pendingAi = rec.pendingAi.filter(function (x) { return x !== r.qid; });
+    }
+  }
+  /* 没判完的（超预算/失败）也算 pending，留给自动重判 */
+  for (const qid of still) {
+    if (rec.pendingAi.indexOf(qid) < 0) rec.pendingAi.push(qid);
+  }
+  if (rec.pendingAi.length && !rec.retryAt) rec.retryAt = Date.now() + Q_RETRY_DELAY_MS;
+  await env.KV.put('q:sub:' + subId, JSON.stringify(rec));
+
+  return json({
+    ok: true, subId: subId, done: results.length, remain: still.length,
+    /* ★ 每题的完整判定结果一起返回（前端回顾页要显示得分/命中/理由）。
+       10 道题约 3 KB，不影响传输量。 */
+    results: results.map(function (r) { return { qid: r.qid, g: r.g }; }),
+    pending: rec.pendingAi, ms: Date.now() - t0
+  });
 }
 
 /* POST /api/q/finish —— 全部判完：汇总总分 + 可信度 + 发通知 */
@@ -1747,10 +2448,10 @@ async function handleQFinish(req, env) {
   if (!rec) return fail('考试记录不存在', 404);
   if (rec.name !== sess.name) return fail('只能提交自己的卷', 403);
 
-  const qb = await qLoadQbank(env);
-  const board = qFindBoard(qb, rec.board);
-  /* ★ 卷子清单：普通板块 = 板块全部题；系列考试 = rec.paper 里那 80 道 */
-  const items = qRecItems(rec, qb);
+  /* ★ 卷子清单：普通板块 = 板块全部题；系列考试 = rec.paper 里那 80 道。
+     优先用**交卷时写下的快照**（在 rec 里，不用再拉题库）；老记录才回退读题库。 */
+  const items = await qPaperItems(env, rec);
+  if (!items || !items.length) return fail('题目不可用，请联系管理员', 503);
 
   let score = 0, confSum = 0, confN = 0, shortCount = 0, shortMax = 0, pending = 0;
   const perQ = {};
@@ -1817,9 +2518,9 @@ async function handleQFinish(req, env) {
        只发一条，别把学生的通知刷屏。 */
   if (pending > 0 && !rec.pendingNotified) {
     const resetTxt = qFmtClock(rec.retryAt);
-    await qNotify(env, rec.name, 'grading_pending', '简答题暂时没判出分',
+    await qNotify(env, rec.name, 'grading_pending', '简答题待人工判分',
       '你刚提交的「' + rec.boardName + '」考试，选择题和填空题已经判完，但 ' + pending
-      + ' 道简答题暂时没判出分（AI 判分服务不可用），先记 0 分。'
+      + ' 道简答题暂时没判出分（**AI 判分服务当前不可用** —— 通常是服务器出网受限或模型额度用尽），先记 0 分。'
       + '系统会在 ' + (resetTxt || '稍后') + ' 自动重判；'
       + '管理员复核后会在「我的考试记录」里给出最终成绩。',
       '#/');
@@ -1827,7 +2528,8 @@ async function handleQFinish(req, env) {
     await env.KV.put('q:sub:' + subId, JSON.stringify(rec));
   }
 
-  if (!pending) await qAfterGrading(env, rec, board);
+  /* ★ board 传 null：qAfterGrading 内部自己走快照取题，不用再拉整份题库 */
+  if (!pending) await qAfterGrading(env, rec, null);
   return json({
     ok: true, subId: subId, score: score, totalScore: rec.totalScore,
     confidence: confidence, pending: pending, status: rec.status
@@ -1889,7 +2591,7 @@ function qComputeWrong(rec, board, items) {
 /* 删掉一条考试记录后，把「最好成绩」和「错题本」一起同步过去。
    ★ 原来只删了 exams 里那一条 —— 卡片上还挂着「最好 120/150」「错题 1」，
      用户看到的就是「记录删了、数据还在」（用户反馈：不会同步更新）。 */
-function qSyncAfterExamRemoved(st, rec, board) {
+function qSyncAfterExamRemoved(st, rec, board, items) {
   if (!st || !rec) return;
   /* 1) 最好成绩：只有被删的这条**正是**该板块的最佳成绩时才重算。
         （不无条件重算 —— exams 是滚动窗口，外面可能还有更早的历史最好。） */
@@ -1909,10 +2611,13 @@ function qSyncAfterExamRemoved(st, rec, board) {
   /* 2) 错题本：这次考试答错的选择题，次数减 1；减到 0 就删掉。
         （错题本里只有选择题 —— 练习模式也只对选择题 markWrong。） */
   if (st.wrong && typeof st.wrong === 'object') {
-    const w = qComputeWrong(rec, board);
+    const w = qComputeWrong(rec, board, items);
     const choiceIds = {};
     if (rec && Array.isArray(rec.paper) && rec.paper.length) {
       for (const it of rec.paper) if (it.type === 'choice') choiceIds[it.id] = 1;
+    } else if (items && items.length) {
+      /* ★ 用快照里的题目清单（不用再拉整份题库） */
+      for (const it of items) if (it.q && it.q.type === 'choice') choiceIds[it.q.id] = 1;
     } else {
       for (const q of ((board && board.questions) || [])) if (q.type === 'choice') choiceIds[q.id] = 1;
     }
@@ -1969,7 +2674,10 @@ async function qAfterGrading(env, rec, board, opts) {
     /* ★ 后端**自己算错题**（以前只写分数、不写错题）。
        少了 wrongIds，后台历史抽屉就显示「全对」、点开什么都没有 ——
        用户反馈「我点了它，没有反应」。 */
-    const wrong = qComputeWrong(rec, board);
+    /* ★ 错题计算也走**快照**（rec.snap 里就有题目），不再拉整份题库。
+       老记录没有快照时 qPaperItems 会自动回退去读题库。 */
+    const snapItems = await qPaperItems(env, rec);
+    const wrong = qComputeWrong(rec, board, snapItems);
     const entry = {
       at: rec.at, board: rec.board, boardName: rec.boardName,
       score: rec.finalScore, total: rec.totalScore, usedMs: rec.usedMs,
@@ -2001,21 +2709,60 @@ async function qAfterGrading(env, rec, board, opts) {
     if (u && u.enabled && (u.role === 'admin' || u.role === 'owner')) admins.push(u.name);
   }
   const low = rec.confidence != null && rec.confidence < 70;
+  /* ★ 这场卷子里 AI 到底判了几道简答题（未作答的不算） */
+  const aiGraded = qAiGradedCount(rec);
+  const shortTotal = rec.shortCount || 0;
+  const blankShort = Math.max(0, shortTotal - aiGraded);
   if (!opts.skipAdminNotify) {
+    /* ★ 2026-11-26 用户要求：中途退出的**次数**要在通知里体现出来
+       （"退 1 次写 1 次" —— 管理员一眼看出这份卷子是不是断断续续答的）。 */
+    const exitsN = Number(rec.exits) || 0;
+    const exitTxt = exitsN > 0
+      ? '（该考生<b>中途退出 ' + exitsN + ' 次</b>，用时已锁定。）'
+      : '';
     for (const nm of admins) {
+      /* ★ 文案必须说实话：没让 AI 判过就别写「AI 建议得分 / 由 AI 判定」。 */
+      const body = aiGraded > 0
+        ? (rec.name + ' 刚提交了「' + rec.boardName + '」考试。AI 建议得分 ' + rec.finalScore
+          + ' / ' + rec.totalScore + '，整体可信度 ' + rec.confidence + '%。'
+          + (shortTotal ? shortTotal + ' 道简答题由 AI 判定'
+            + (blankShort ? '（其中 ' + blankShort + ' 道未作答，按 0 分计）' : '')
+            + '，建议优先复核其中可信度偏低的几题。' : '')
+          + exitTxt)
+        : (rec.name + ' 刚提交了「' + rec.boardName + '」考试。'
+          + '**本次没有 AI 判分**（' + (shortTotal || 0) + ' 道简答题未作答，按 0 分计）。'
+          + '当前显示 ' + rec.finalScore + ' / ' + rec.totalScore
+          + ' 只包含选择题和填空题，可信度不适用。建议在「待复核」里逐题人工确认。'
+          + exitTxt);
       await qNotify(env, nm, low ? 'review_low' : 'review_new',
         low ? '⚠ 有低可信度的判分待复核' : '有新的考试待复核',
-        rec.name + ' 刚提交了「' + rec.boardName + '」考试。AI 建议得分 ' + rec.finalScore
-        + ' / ' + rec.totalScore + '，整体可信度 ' + rec.confidence + '%。'
-        + (rec.shortCount ? rec.shortCount + ' 道简答题由 AI 判定，建议优先复核其中可信度偏低的几题。' : ''),
+        body,
         '#/review', rec.name);
+    }
+    /* ★★ 站外邮件：**只有普通用户交卷待复核**才发。
+       管理员/拥有者自己考的卷不发（人就在页面上）；测试账号交卷也不发
+       （站内通知照发，只是不发邮件 —— 这是「测试」角色存在的意义）。
+       整段自带 try/catch，邮件出问题绝不影响判分主流程。 */
+    try {
+      const fromRole = await qRoleOf(env, rec.name);
+      if (fromRole === 'user') {
+        await qMailAdmins(env, qReviewMail(rec, low));
+      }
+    } catch (e) {
+      console.log('[mail] 触发失败（不影响判分）：' + String((e && e.message) || e));
     }
   }
   /* 通知答题人 */
-  await qNotify(env, rec.name, 'grading_done', '等待管理员复核',
-    '「' + rec.boardName + '」考试已完成初步判分：AI 建议得分 ' + rec.finalScore
-    + ' / ' + rec.totalScore + '，整体可信度 ' + rec.confidence + '%。'
-    + '这只是初步结果，管理员会逐题复核，最终成绩以复核结果为准。',
+  await qNotify(env, rec.name, 'grading_done',
+    aiGraded > 0 ? '等待管理员复核' : '已交卷，等待人工判分',
+    aiGraded > 0
+      ? ('「' + rec.boardName + '」考试已完成初步判分：AI 建议得分 ' + rec.finalScore
+        + ' / ' + rec.totalScore + '，整体可信度 ' + rec.confidence + '%。'
+        + '这只是初步结果，管理员会逐题复核，最终成绩以复核结果为准。')
+      : ('「' + rec.boardName + '」考试已交卷：当前得分 ' + rec.finalScore + ' / ' + rec.totalScore
+        + '（只包含选择题和填空题）。'
+        + (shortTotal ? '本次 ' + shortTotal + ' 道简答题未作答，没有经过 AI 判分。' : '本次没有简答题。')
+        + '管理员会逐题复核，最终成绩以复核结果为准。'),
     '#/');
 }
 
@@ -2047,17 +2794,16 @@ async function handleQSubmissions(req, env, path, subId) {
 
   const list = await env.KV.list({ prefix: 'q:sub:' });
   const rows = [];
-  let qb = null;
-  if (subId) qb = await qLoadQbank(env);
   for (const k of list.keys) {
     const r = await env.KV.get(k.name, 'json');
     if (!r || !r.id) continue;   /* 不是考试记录（防御） */
     if (subId) {
       if (r.id !== subId) continue;
-      const board = qFindBoard(qb, r.board);
       const detail = {};
-      /* ★ 卷子清单：普通板块 = 板块全部题；系列考试 = rec.paper 里那 80 道（跨三个板块） */
-      const items = qRecItems(r, qb);
+      /* ★ 卷子清单：优先用**快照**（交卷时写下的），老记录才回退去拉整份题库。
+         板块显示名也在快照里（it.label），所以这里完全不用题库。 */
+      const items = await qPaperItems(env, r);
+      if (!items || !items.length) continue;
       /* ★ 同上：逐题读独立 key */
       const ids = items.map(function (it) { return it.q.id; });
       const aiAll = await qGatherAi(env, r.id, ids, r.ai);
@@ -2069,8 +2815,8 @@ async function handleQSubmissions(req, env, path, subId) {
           type: q.type, stem: q.stem, score: qScore,
           /* ★ 来源板块：系列考试里每道题标「开源系统产品·V6X飞控控制器」
              （用户 2026-11-24 要求每题标出是哪个板块的） */
-          boardId: it.boardId || (board && board.id) || null,
-          boardLabel: qBoardLabel(qb, qFindBoard(qb, it.boardId || (board && board.id))),
+          boardId: it.boardId || null,
+          boardLabel: it.label || '',
           options: q.options || null, reference: q.reference || null,
           points: q.points || null,
           /* ★ blanks 要给**考生作答**（含标准答案/填写内容/命中与否/每空可信度），
@@ -2113,7 +2859,9 @@ async function handleQSubmissions(req, env, path, subId) {
       id: r.id, name: r.name, board: r.board, boardName: r.boardName,
       at: r.at, usedMs: r.usedMs, score: r.finalScore, total: r.totalScore,
       confidence: r.confidence, status: r.status,
-      shortCount: r.shortCount || 0, shortMax: r.shortMax || 0
+      shortCount: r.shortCount || 0, shortMax: r.shortMax || 0,
+      /* ★ 2026-11-26：中途退出次数（前端列表要显示"退 N 次"） */
+      exits: Number(r.exits) || 0
     });
   }
   if (subId) return fail('考试记录不存在', 404);
@@ -2121,33 +2869,59 @@ async function handleQSubmissions(req, env, path, subId) {
   return json({ ok: true, rows: rows });
 }
 
-/* DELETE /api/q/submissions/:id —— 删掉一条考试记录（误交 / 重复的卷子） */
+/* DELETE /api/q/submissions/:id —— 删掉一条考试记录（误交 / 重复的卷子）
+   ★★ 2026-11-26：支持删「孤儿记录」—— id 形如 `@orphan:<时间戳>:<板块>`。
+      这种记录**明细从来没存到服务端**（交卷时网关失败），只在成绩汇总里留了一条，
+      用户在管理后台看到"考试场次 1"但点开是空的、也删不掉（用户 2026-11-26 反馈）。
+      定位方式：按「时间戳 + 板块」精确匹配汇总里的那一条。 */
 async function handleQSubDelete(req, env, subId) {
   const bad = assertSameOrigin(req, env);
   if (bad) return bad;
   const admin = await isQuizAdmin(req, env);
   if (!admin) return fail('需要管理员权限', 403);
 
+  /* ★ 孤儿记录：没有明细，只能按"时间+板块"从汇总里精确摘掉那一条 */
+  const orphanM = /^@orphan:(\d+):(.*)$/.exec(String(subId || ''));
+  if (orphanM) {
+    const oAt = Number(orphanM[1]);
+    const oBoard = orphanM[2] || '';
+    const names = await qUserNames(env);
+    let removed = 0, hitName = '';
+    for (const nm of names) {
+      try {
+        const sk = qState(nm);
+        const cur = (await env.KV.get(sk, 'json')) || {};
+        const st = (cur.state && typeof cur.state === 'object') ? cur.state : {};
+        if (!Array.isArray(st.exams)) continue;
+        const before = st.exams.length;
+        st.exams = st.exams.filter(function (e) {
+          /* ★ 只摘"没有明细"的那一条 —— 有 subId 的绝不能碰（那是真人记录） */
+          if (e && e.subId) return true;
+          return !(Number(e.at || 0) === oAt && String(e.board || '') === oBoard);
+        });
+        if (st.exams.length !== before) {
+          removed += before - st.exams.length;
+          hitName = nm;
+          qCleanOrphanBest(st);
+          await env.KV.put(sk, JSON.stringify({ state: st, name: nm, at: Date.now() }));
+        }
+      } catch (e) { /* 忽略 */ }
+    }
+    if (!removed) return fail('这条记录已经不在了', 404);
+    return json({ ok: true, id: subId, name: hitName, cleaned: [hitName], orphan: true });
+  }
+
   const key = 'q:sub:' + subId;
   const rec = await env.KV.get(key, 'json');
-  let board = null;
+  /* ★ 用快照取题（不再拉整份题库）；后面摘汇总时也要用 */
+  const snapItems = rec ? await qPaperItems(env, rec) : null;
 
   /* ★ 明细可能**已经没了**（删过一次 / 180 天过期），但成绩汇总里还留着这一条。
      原来这里直接 404 → 汇总永远摘不掉 → 后台「考试=1」删了还在，
      用户再点就是「读取失败」。现在：**明细没了也照样把汇总摘干净**。 */
   if (rec) {
-    /* 每道题的 AI 判定是独立 key，要一并删掉。
-       ★ 必须**并行**删：100 道题串行 delete 实测要 6 秒多，
-         前端等得以为没删掉（列表不刷新）。 */
-    const qb = await qLoadQbank(env);
-    board = qFindBoard(qb, rec.board);
-    /* ★ 系列考试的卷子跨多个板块 → 用卷子清单取题 id，别只按第一个板块删 */
-    const qids = qRecItems(rec, qb).map(function (it) { return it.q.id; });
-    const dels = qids.map(function (qid) {
-      return env.KV.delete(qAiKey(subId, qid)).catch(function () { });
-    });
-    await Promise.all(dels);
-    await env.KV.delete(key);
+    /* ★ 删干净：记录本身 + 每道题的 AI 判定缓存 + 账号索引 */
+    await qDeleteSub(env, subId, rec.name);
   }
 
   /* 答题人自己的成绩记录里也摘掉这一条。
@@ -2166,7 +2940,7 @@ async function handleQSubDelete(req, env, subId) {
         if (st.exams.length !== before) {
           /* ★ 记录删了，「最好成绩」和「错题本」也要跟着走 ——
              否则卡片上还挂着「最好 120/150」「错题 1」，看着像没删干净。 */
-          if (rec && rec.name === nm) qSyncAfterExamRemoved(st, rec, board);
+          if (rec && rec.name === nm) qSyncAfterExamRemoved(st, rec, null, snapItems);
           qCleanOrphanBest(st);
           cleaned.push(nm);
           await env.KV.put(sk, JSON.stringify({ state: st, name: nm, at: Date.now() }));
@@ -2191,12 +2965,12 @@ async function handleQReview(req, env, subId) {
   if (!rec) return fail('考试记录不存在', 404);
 
   const perQ = (b.perQ && typeof b.perQ === 'object') ? b.perQ : {};
-  const qb = await qLoadQbank(env);
-  const board = qFindBoard(qb, rec.board);
   const finalPer = {};
   let score = 0;
-  /* ★ 卷子清单：普通板块 = 板块全部题；系列考试 = rec.paper 里那 80 道 */
-  const items = qRecItems(rec, qb);
+  /* ★ 卷子清单：优先用**快照**（交卷时写下的），老记录才回退去拉整份题库。
+     复核每题都要用到题目，所以这里是最需要省配额的地方。 */
+  const items = await qPaperItems(env, rec);
+  if (!items || !items.length) return fail('题目不可用，请联系管理员', 503);
   const ids = items.map(function (it) { return it.q.id; });
   const aiAll = await qGatherAi(env, subId, ids, rec.ai);
   for (const it of items) {
@@ -2243,7 +3017,8 @@ async function handleQReview(req, env, subId) {
       st.exams[hit].pending = false;
       st.exams[hit].reviewed = true;
     } else {
-      const wrong = qComputeWrong(rec, board);
+      /* ★ 错题计算走**快照**（items 就是从快照来的），不再拉整份题库 */
+      const wrong = qComputeWrong(rec, null, items);
       st.exams.push({
         at: rec.at, board: rec.board, boardName: rec.boardName,
         score: score, total: rec.totalScore, usedMs: rec.usedMs,
@@ -2280,8 +3055,17 @@ const Q_RETRY_TOTAL_BUDGET_MS = 120000;        /* ★ 整轮（所有记录加�
 async function qRetryOne(env, rec, board, now, deadline, qb) {
   const pend = (rec.pendingAi || []).slice();
   if (!pend.length) return { done: 0, remain: 0, ok: true };
-  /* ★ 系列考试的卷子跨多个板块 → board 查不到，按卷子清单取题（要真题目：题干/得分点要喂给模型） */
-  const qs = qRecItems(rec, qb).map(function (it) { return it.q; }).filter(function (q) {
+  /* ★ 系列考试的卷子跨多个板块 → board 查不到，按卷子清单取题（要真题目：题干/得分点要喂给模型）
+     ★ 优先用**快照**（交卷时写下的）—— 重判是判分里最频繁的动作，
+       以前每次都重拉整份题库（~2.4 MB），配额就是这么爆的。 */
+  const items = await qPaperItems(env, rec);
+  let src = items;
+  if (!src) {
+    /* 老记录没有快照 → 才回退去拉整份题库 */
+    const qb2 = await qLoadQbank(env);
+    src = qb2 ? qRecItems(rec, qb2).map(function (it) { return { q: it.q, score: it.score, boardId: it.boardId }; }) : [];
+  }
+  const qs = src.map(function (it) { return it.q; }).filter(function (q) {
     return pend.indexOf(q.id) >= 0;
   });
   let done = 0;
@@ -2322,8 +3106,8 @@ async function qRetryOne(env, rec, board, now, deadline, qb) {
 
   /* 重新汇总总分与可信度
      ★ 系列考试的卷子跨多个板块 → 必须按卷子清单（items）汇总，
-       否则 board 为空 → 分数被算成 0。 */
-  const items = qRecItems(rec, qb);
+       否则 board 为空 → 分数被算成 0。
+     ★ items 已经在上面取好了（优先快照），这里直接复用，不再拉题库。 */
   const ids = items.map(function (it) { return it.q.id; });
   const aiAll = await qGatherAi(env, rec.id, ids, rec.ai);
   let score = 0, confSum = 0, confN = 0;
@@ -2385,9 +3169,8 @@ async function qRetryAllDue(env, onlyName, force) {
     if (!force && (rec.retryAt || 0) > now) { notYet++; continue; }
     if (Date.now() > deadline) { budgetOut++; continue; }   /* 整轮预算用完，剩下下轮再说 */
     due++;
-    if (!qb) qb = await qLoadQbank(env);   /* ← 懒加载：只有真的要判分时才读题库 */
-    const board = qFindBoard(qb, rec.board);
-    const r = await qRetryOne(env, rec, board, now, deadline, qb);
+    /* ★ 取题走快照（qRetryOne 内部处理），这里**不再拉整份题库** */
+    const r = await qRetryOne(env, rec, null, now, deadline, null);
     redone += r.done; remain += r.remain;
     await env.KV.put('q:sub:' + rec.id, JSON.stringify(rec));
     /* ★★ 重判**全部成功** → 把成绩正式写进汇总（成绩记录/最好成绩/错题本/通知学生）。
@@ -2396,7 +3179,7 @@ async function qRetryAllDue(env, onlyName, force) {
        这张卷子的成绩就**永远丢了** —— 交卷记录还在，但考试次数/最好成绩/错题本都不动。
        skipAdminNotify：下面那段循环已经给管理员发过一条通知了，别重复发。 */
     if (r.done && r.remain === 0 && rec.status !== 'reviewed') {
-      try { await qAfterGrading(env, rec, board, { skipAdminNotify: true }); }
+      try { await qAfterGrading(env, rec, null, { skipAdminNotify: true }); }
       catch (e) { /* 写成绩失败不影响重判流程 */ }
     }
     /* ★ score 要取 rec.finalScore —— 记录里**没有** score 字段，
@@ -2463,7 +3246,9 @@ async function handleQMySubs(req, env) {
     rows.push({
       id: r.id, board: r.board, boardName: r.boardName, at: r.at, usedMs: r.usedMs,
       score: r.finalScore, total: r.totalScore, confidence: r.confidence,
-      status: r.status, shortCount: r.shortCount || 0, shortMax: r.shortMax || 0
+      status: r.status, shortCount: r.shortCount || 0, shortMax: r.shortMax || 0,
+      /* ★ 2026-11-26：中途退出次数（考生自己也能看到"我退出了几次"） */
+      exits: Number(r.exits) || 0
     });
   }
   rows.sort(function (a, b2) { return (b2.at || 0) - (a.at || 0); });
@@ -2484,15 +3269,10 @@ async function handleQMySubDelete(req, env, subId) {
   if (rec && rec.name !== sess.name) return fail('只能删除自己的考试记录', 403);
 
   /* 明细 + 每题的 AI 判定（有才删） */
-  const qb = await qLoadQbank(env);
-  const board = qFindBoard(qb, rec ? rec.board : null);
-  /* ★ 系列考试的卷子跨多个板块 → 用卷子清单取题 id */
-  const qids = rec ? qRecItems(rec, qb).map(function (it) { return it.q.id; }) : [];
-  const dels = qids.map(function (qid) {
-    return env.KV.delete(qAiKey(subId, qid)).catch(function () { });
-  });
-  await Promise.all(dels);
-  try { await env.KV.delete(key); } catch (e) { /* 忽略 */ }
+  /* ★ 删干净：记录本身 + 每道题的 AI 判定缓存 + 账号索引 */
+  const myItems = rec ? await qPaperItems(env, rec) : null;
+  if (rec) await qDeleteSub(env, subId, rec.name);
+  else { try { await env.KV.delete(key); } catch (e) { /* 忽略 */ } }
 
   /* 成绩汇总里摘掉这一条（明细不在也要摘） */
   let removed = 0;
@@ -2506,7 +3286,7 @@ async function handleQMySubDelete(req, env, subId) {
       removed = before - st.exams.length;
       /* ★ 记录删了，「最好成绩」和「错题本」也要跟着走 ——
          否则卡片上还挂着「最好 120/150」「错题 1」，看着像没删干净。 */
-      if (removed > 0 && rec) qSyncAfterExamRemoved(st, rec, board);
+      if (removed > 0 && rec) qSyncAfterExamRemoved(st, rec, null, myItems);
       qCleanOrphanBest(st);
       await env.KV.put(sk, JSON.stringify({ state: st, name: sess.name, at: Date.now() }));
     }
@@ -2527,11 +3307,11 @@ async function handleQMySubDetail(req, env, subId) {
   if (!rec) return fail('考试记录不存在', 404);
   if (rec.name !== sess.name) return fail('只能查看自己的考试记录', 403);
 
-  const qb = await qLoadQbank(env);
-  const board = qFindBoard(qb, rec.board);
   const detail = {};
-  /* ★ 卷子清单：普通板块 = 板块全部题；系列考试 = rec.paper 里那 80 道（跨三个板块） */
-  const items = qRecItems(rec, qb);
+  /* ★ 卷子清单：普通板块 = 板块全部题；系列考试 = rec.paper 里那 80 道（跨三个板块）。
+     优先用**快照**（交卷时写下的），老记录才回退去拉整份题库。 */
+  const items = await qPaperItems(env, rec);
+  if (!items || !items.length) return fail('题目不可用，请联系管理员', 503);
   const ids = items.map(function (it) { return it.q.id; });
   const aiAll = await qGatherAi(env, subId, ids, rec.ai);
   for (const it of items) {
@@ -2543,9 +3323,10 @@ async function handleQMySubDetail(req, env, subId) {
     const item = {
       no: q.no, seq: (q.seq != null) ? q.seq : q.no,
       type: q.type, stem: q.stem, score: qScore,
-      /* ★ 来源板块标签：系列考试里每题标「开源系统产品·V6X飞控控制器」 */
-      boardId: it.boardId || (board && board.id) || null,
-      boardLabel: qBoardLabel(qb, qFindBoard(qb, it.boardId || (board && board.id))),
+      /* ★ 来源板块标签：系列考试里每题标「开源系统产品·V6X飞控控制器」
+         （板块显示名在快照里，不用再拉题库算） */
+      boardId: it.boardId || null,
+      boardLabel: it.label || '',
       /* ★ 每题可信度（与管理员那边同一个口径） */
       conf: (q.type === 'short')
         ? ((g && typeof g.confidence === 'number') ? g.confidence : null)
@@ -2894,6 +3675,32 @@ async function handleQRegister(req, env) {
 
   const sess = await qIssueSession(env, Object.assign({}, u, { keep: parseKeep(b.keep) }),
     req, String(b.did || '').slice(0, 64));
+
+  /* ★ 新人欢迎通知（2026-11-25 用户要求）：
+     注册成功的那一刻，**只给刚注册的这一个账号**发一条站内通知。
+     qNotify 内部自带 try/catch —— 通知写失败绝不能把注册搞失败。 */
+  await qNotify(env, u.name, 'welcome', '欢迎加入产品培训答题库',
+    '**' + u.name + '**，你好！欢迎加入产品培训答题库。\n\n'
+    + '这里汇总了 **Droneer 各产品线的培训题库**，可以逐题练习、看题目总览，也可以按模块参加模拟考试。\n\n'
+    + '考试模式提交后由 **AI 初步判分**：客观题自动比对，简答题由 AI 对照参考答案给分并说明理由。'
+    + 'AI 的结果只是初步结论，**最终成绩以管理员人工复核为准**，复核完成后你会收到站内通知。\n\n'
+    + '有问题可以联系管理员。',
+    '#/');
+
+  /* ★ 新人标记：把该账号的答题状态初始化出来，带 tutorialDone = 0。
+     这个字段是「**新手指引还没做过**」的唯一标志：
+       - 0  → 新账号首次登录，要强制走一遍新手指引
+       - 1  → 已经做过（或跳过了），不再强制
+       - 字段不存在 → **老账号**（迁移过来的），不弹教程
+     ★ 所以这里必须显式写成 0，不能靠「缺字段 = 没做过」——
+       那样 2026-11-25 之前就注册的老账号（熊宇/王兴/…）也会被强制弹一遍。 */
+  try {
+    await env.KV.put(qState(u.name), JSON.stringify({
+      state: { wrong: {}, progress: {}, exams: [], best: {}, wrongResetAt: 0, tutorialDone: 0 },
+      name: u.name, at: Date.now()
+    }));
+  } catch (e) { /* 标记写失败只是不弹教程，不影响注册 */ }
+
   return json({
     ok: true, user: { name: u.name, role: u.role },
     token: sess.token, expireAt: sess.expireAt
@@ -2961,11 +3768,11 @@ async function handleQLogin(req, env) {
   if (!name) return fail('请填写账号');
   if (!pwd && !keepOn) return fail('请填写账号与密码');
 
-  /* 暴力破解限速：同 IP 同一账号连错 5 次 → 只锁这个账号 10 分钟；
-     同 IP 跨账号连错 30 次 → 锁这个 IP 30 分钟（防批量撞库）。
-     ★ 不再因为「某人输错自己密码」而连坐整个办公室。 */
+  /* ★ 账号级锁：**只用账号名**（不再拼 IP —— EdgeOne 的 IP 每次都变，
+     拼进去就等于没锁，2026-11-26 实测确认过）。
+     IP 级计数（30 次）仍然保留作兜底。 */
   const ip = clientIp(req);
-  const lockKey = qLock(ip, name);
+  const lockKey = qLock(name);
   const lock = await env.KV.get(lockKey);
   if (lock && Date.now() < Number(lock)) {
     return fail('失败次数过多，请 ' + Math.ceil((lock - Date.now()) / 60000) + ' 分钟后再试', 429);
@@ -3084,6 +3891,16 @@ function sanitizeQuizState(st) {
   /* ★ wrongResetAt：错题本被「一次性清空」的时刻。
      客户端拿它跟自己记住的比 —— 服务端更新了就说明本机缓存的错题已作废。 */
   out.wrongResetAt = Number(st.wrongResetAt) || 0;
+
+  /* ★ tutorialDone：新手指引做完没有。
+     0 = 新账号还没做（首次登录要强制走一遍）
+     1 = 已做（或已跳过），不再强制
+     **字段不存在** = 2026-11-25 之前注册的老账号 —— 不弹教程。
+     ★ 所以这里不能写 `st.tutorialDone ? 1 : 0`（那样老账号会被当成 0 = 待做），
+       必须区分「没有这个字段」和「这个字段是 0」。 */
+  if (st.tutorialDone !== undefined && st.tutorialDone !== null) {
+    out.tutorialDone = Number(st.tutorialDone) ? 1 : 0;
+  }
   if (st.wrong && typeof st.wrong === 'object') {
     let n = 0;
     for (const qid of Object.keys(st.wrong)) {
@@ -3171,10 +3988,16 @@ async function handleQQuizState(req, env) {
     const rec = await env.KV.get(key, 'json');
     const st = (rec && rec.state) ? rec.state : null;
     /* ★ 下发之前先滤掉「明细已不在」的记录 ——
-       不然客户端会把这些幽灵缓存推回来，用户明明删了它又冒出来。 */
+       不然客户端会把这些幽灵缓存推回来，用户明明删了它又冒出来。
+       ★★ 2026-11-28 修：原来还有一条 `!e.subId` 的豁免 ——
+          「没有 subId 就留下」 → **无 subId 的幽灵记录因此永远删不掉**：
+          GET 原样下发 → 前端缓存 → POST 整份推回 → 复活。
+          ★ 现在：**没有 subId 的记录一律不下发**（它们既查不到明细、也不算场次）。 */
     if (st && Array.isArray(st.exams)) {
       const live = await qLiveSubIds(env);
-      if (live) st.exams = st.exams.filter(function (e) { return !e || !e.subId || live[e.subId]; });
+      if (live) st.exams = st.exams.filter(function (e) {
+        return !!(e && e.subId && live[e.subId]);
+      });
     }
     return json({ ok: true, state: st });
   }
@@ -3184,9 +4007,13 @@ async function handleQQuizState(req, env) {
     if (b.op === 'load') {
       const rec = await env.KV.get(key, 'json');
       const st = (rec && rec.state) ? rec.state : null;
+      /* ★ 同 GET：没有 subId 的幽灵记录不能原样下发，
+         否则前端缓存住 → 下次 persist 整份推回 → 删掉的记录又复活（2026-11-28 修）。 */
       if (st && Array.isArray(st.exams)) {
         const live = await qLiveSubIds(env);
-        if (live) st.exams = st.exams.filter(function (e) { return !e || !e.subId || live[e.subId]; });
+        if (live) st.exams = st.exams.filter(function (e) {
+          return !!(e && e.subId && live[e.subId]);
+        });
       }
       return json({ ok: true, state: st });
     }
@@ -3244,7 +4071,17 @@ async function handleQQuizState(req, env) {
     const pst = (prev && prev.state) ? prev.state : null;
     const keepOnlyLive = function (arr) {
       return (arr || []).filter(function (e) {
-        if (!e || !e.subId) return true;      /* 没有 subId 的（离线卷/老记录）留��� */
+        /* ★★ 2026-11-28 修（幽灵记录"删了又回来"的根因）：
+           原来这里 `if (!e || !e.subId) return true;` —— **没有 subId 的一律保留**。
+           ★ 但「没有 subId」有两种情况，之前的代码没区分：
+             ① 老数据/离线卷：明细从来没存到服务端 → 保留是合理的；
+             ② **幽灵记录**：明细曾经存在、后来被删了，汇总里还留着 → **必须清掉**。
+           ★ 结论：**没有 subId 的记录一律不保留**。
+             它既查不到明细（管理员点开是空的）、也算不进场次，
+             留着只会被前端缓存住、每次 persist 整份推回来 → 永远删不掉。
+             （真正的离线卷也没有明细，保留同样没有价值。） */
+        if (!e) return false;
+        if (!e.subId) return false;
         if (live[String(e.subId)]) return true;
         dropped.push(String(e.subId));
         return false;
@@ -3412,16 +4249,35 @@ async function collectQuizRows(env) {
     const rec = await env.KV.get(qState(u.name), 'json');
     const st = (rec && rec.state) ? rec.state : null;
     const examsRaw = (st && Array.isArray(st.exams)) ? st.exams : [];
-    /* 明细已不存在的（孤儿汇总）不算数 */
+    /* 明细已不存在的（孤儿汇总）不算数
+       ★★ 2026-11-26 修：原来条件是 `!e || !e.subId || live[e.subId]` ——
+          **没有 subId 的（明细从来没存上）反而被算进去了**，
+          于是管理后台显示「考试场次 1」，而「全部记录」里那条根本不存在，
+          两个数字对不上（用户 2026-11-26 反馈"总考试数量也对不上"）。
+          ★ 现在：**只有明细确实存在的才算场次**。
+            没 subId 的（孤儿）单独放 orphanExams —— 不计入场次，
+            但**仍然要在列表里显示**，否则管理员根本看不到、也删不掉它。 */
+    const orphanExams = [];
     const exams = live ? examsRaw.filter(function (e) {
-      return !e || !e.subId || live[e.subId];
-    }) : examsRaw;
+      if (!e) return false;
+      if (!e.subId) { orphanExams.push(e); return false; }   /* 孤儿：不计场次 */
+      return !!live[e.subId];
+    }) : examsRaw.filter(function (e) {
+      if (!e) return false;
+      if (!e.subId) { orphanExams.push(e); return false; }
+      return true;
+    });
     const last = exams.length ? exams[exams.length - 1] : null;
     const best = (st && st.best && last) ? (st.best[last.board] || null) : null;
     rows.push({
       name: u.name, role: u.role || 'user', enabled: !!u.enabled,
       createdAt: u.createdAt || 0, lastLoginAt: u.lastLoginAt || null,
-      exams: exams.length, examList: exams,
+      /* ★ 场次 = 明细确实存在的条数（与「全部记录」口径一致） */
+      exams: exams.length,
+      /* ★ 列表里带上孤儿记录（明细没存上的）—— 不计入场次，但要**看得见**，
+         否则管理员既对不上数，也没法把它删掉（用户 2026-11-26 反馈）。 */
+      examList: exams.concat(orphanExams),
+      orphanCount: orphanExams.length,
       score: last ? last.score : null, total: last ? last.total : null,
       at: last ? last.at : null,
       /* 错题数只算**当前题库里还有的**那些（老题号的孤儿错题不算，
@@ -3552,7 +4408,11 @@ async function handleQAdminUsers(req, env, path) {
       if (u.role === 'owner' || QUIZ_OWNERS.indexOf(u.name) >= 0) {
         return fail('拥有者身份固定，不能修改', 403);
       }
-      u.role = (b.role === 'admin') ? 'admin' : 'user';
+      /* ★ 四档角色：owner / admin / test / user。
+         test（绿底标签）= 权限**等同普通用户**，唯一区别是它交卷产生的
+         「待复核」提醒**不发站外邮件**（站内通知照发）。
+         isQuizAdmin 仍然只认 admin/owner，所以 test 进不了管理后台。 */
+      u.role = (b.role === 'admin') ? 'admin' : (b.role === 'test') ? 'test' : 'user';
     }
     if (b.pwd) {
       if (String(b.pwd).length < 6) return fail('密码至少 6 位');
@@ -3563,11 +4423,18 @@ async function handleQAdminUsers(req, env, path) {
     }
     /* ★ 给当事人发站内通知（文案见 站内通知文案（2026-11-23）.md） */
     if (u.role !== oldRole) {
-      await qNotify(env, u.name, u.role === 'admin' ? 'role_admin' : 'role_user',
-        u.role === 'admin' ? '你已被设为管理员' : '管理员身份已取消',
-        u.role === 'admin'
+      const nowAdmin = u.role === 'admin';
+      const nowTest = u.role === 'test';
+      await qNotify(env, u.name,
+        nowAdmin ? 'role_admin' : (nowTest ? 'role_test' : 'role_user'),
+        nowAdmin ? '你已被设为管理员' : (nowTest ? '你已被设为测试账号' : '管理员身份已取消'),
+        nowAdmin
           ? admin.name + ' 已将你设为答题库管理员，现在你可以查看全员答题数据、导出报表、管理账号。你原有的学习记录不受影响。'
-          : admin.name + ' 已取消你的管理员身份。你原有的学习记录、错题本和考试成绩都不受影响，仍然可以正常答题。',
+          : (nowTest
+            ? admin.name + ' 已将你设为测试账号。你的权限和普通用户完全一样（答题、看成绩、错题本、通知都正常），'
+              + '唯一的区别是：你交卷后的「待复核」提醒只会出现在站内通知里，不会发邮件给管理员和拥有者。'
+              + '你的学习记录、错题本和考试成绩都不受影响。'
+            : admin.name + ' 已取消你的管理员身份。你原有的学习记录、错题本和考试成绩都不受影响，仍然可以正常答题。'),
         '#/', admin.name);
     }
     if (u.enabled === false && oldEnabled) {
@@ -3581,6 +4448,24 @@ async function handleQAdminUsers(req, env, path) {
       await qNotify(env, u.name, 'pwd_reset', '密码已被重置',
         admin.name + ' 已重置你的密码，请用新密码登录。', '#/login', admin.name);
     }
+    /* ★★★ 账号被撤销管理身份 / 被停用 → **同步关掉他的站外邮件通知**，
+       并给**旧邮箱**发一封「以后不会再收到通知」的告知信（标明原因和操作人）。
+       不然人已经走了（或权限没了），管理员邮箱还在收他的考试提醒，
+       而本人也不知道自己的提醒已经被关了。
+       删除账号是另一条路：见下面的 DELETE 分支。 */
+    let mailOff = false;
+    if (u.role !== oldRole && u.role !== 'admin' && u.role !== 'owner' && u.email) {
+      const oldMail = u.email;
+      u.email = ''; mailOff = true;
+      await qSendMail(env, oldMail, qUnbindMail(u.name, oldMail, Date.now(),
+        '管理员身份已被取消', admin.name, false));
+    }
+    if (u.enabled === false && oldEnabled && u.email) {
+      const oldMail = u.email;
+      u.email = ''; mailOff = true;
+      await qSendMail(env, oldMail, qUnbindMail(u.name, oldMail, Date.now(),
+        '账号已被停用', admin.name, false));
+    }
     u.updAt = Date.now();
     await env.KV.put(qUser(id), JSON.stringify(u));
     const s = await env.KV.get(qUid(u.name), 'json');
@@ -3592,7 +4477,7 @@ async function handleQAdminUsers(req, env, path) {
       await env.KV.put(qUid(u.name), JSON.stringify(s), { expirationTtl: TTL_SESSION });
     }
     if (revoke) await qPurgeSessions(env, u.name);
-    return json({ ok: true, revoked: revoke });
+    return json({ ok: true, revoked: revoke, mailOff: mailOff });
   }
 
   /* DELETE —— 删除账号 */
@@ -3605,14 +4490,108 @@ async function handleQAdminUsers(req, env, path) {
       return fail('拥有者不能删除', 403);
     }
     const prev = await env.KV.get(qUid(u.name), 'json');
+    /* ★ 删除账号前先给**旧邮箱**发一封「以后不会再收到通知」的告知信
+       （标明原因=账号已被删除、操作人是谁）。
+       记录马上就没了，不先发就再也发不出这封信了。 */
+    if (u.email) {
+      await qSendMail(env, u.email, qUnbindMail(u.name, u.email, Date.now(),
+        '账号已被删除', admin.name, u.name === admin.name));
+    }
     await env.KV.delete(qUser(id));
     await env.KV.delete(qName(u.name));
     await env.KV.delete(qState(u.name));
+    /* ★★★ 连带删掉这个账号的**全部考试记录**（2026-11-26 修）。
+       原来只删了账号本身，考试记录 q:sub: 留着 →
+       待复核列表里出现一堆「账号已不存在」的幽灵记录，
+       管理员点进去能改分，但成绩写不回任何人（账号都没了）。
+       判分缓存 q:ai:<subId>:<qid> 也一并清掉。 */
+    const subs = await qSubsOfName(env, u.name);
+    /* ★ 空 id 一律跳过 —— 删 "q:sub:"（空 id）既没用又危险 */
+    const realSubs = subs.filter(function (s) { return !!s; });
+    for (const sid of realSubs) {
+      await qDeleteSub(env, sid, u.name);
+    }
     await qPurgeSessions(env, u.name);
     await env.KV.put(qUid(u.name), JSON.stringify({
       token: '', jti: '__deleted__', iat: bumpIat(prev && prev.iat), role: u.role, enabled: false
     }), { expirationTtl: TTL_SESSION });
-    return json({ ok: true });
+    return json({ ok: true, removedSubs: realSubs.length });
+  }
+
+  return fail('不支持的方法', 405);
+}
+
+/* ---------- 答题站：收通知的邮箱（管理员 / 拥有者自己填） ----------
+   ★ 存在**当前登录者**的 q:user:<id>.email 里 ——
+     管理后台是共享页面，但每个人的邮箱只归自己，别的管理员看不到。
+   ★ 账号被撤销管理身份 / 停用 / 删除时，邮箱会同步清空（见 handleQAdminUsers）。 */
+async function handleQAdminEmail(req, env) {
+  const bad = assertSameOrigin(req, env);
+  if (bad) return bad;
+  const admin = await isQuizAdmin(req, env);
+  if (!admin) return fail('需要管理员权限', 403);
+
+  if (req.method === 'GET') {
+    const me = await env.KV.get(qUser(admin.id), 'json');
+    /* 用量：几个管理员/拥有者开了邮件提醒 */
+    let mailUsers = 0, total = 0;
+    const list = await env.KV.list({ prefix: 'q:user:' });
+    for (const k of list.keys) {
+      const u = await env.KV.get(k.name, 'json');
+      if (!u || u.enabled === false) continue;
+      if (u.role !== 'admin' && u.role !== 'owner') continue;
+      total++;
+      if (qValidEmail(u.email)) mailUsers++;
+    }
+    /* 发件域名用量（Resend 免费版上限 3 个）——查不到就 null，前端显示「未配置」 */
+    const domains = await qResendDomains(env);
+    /* ★ 抑制名单：自己的邮箱在里面的话，邮件**发不出去**（Resend 静默丢弃），
+       必须提前告诉管理员，否则他只会觉得「邮件没到」。 */
+    const suppressedList = await qResendSuppressed(env);
+    const myEmail = String((me && me.email) || '').trim();
+    return json({
+      ok: true,
+      email: myEmail,
+      mailUsers: mailUsers,
+      total: total,
+      domains: domains,
+      suppressed: !!myEmail && suppressedList.indexOf(myEmail.toLowerCase()) >= 0,
+      from: String((env && env.RESEND_FROM) || '').trim() || Q_MAIL_FROM_DEFAULT,
+      configured: !!(env && env.RESEND_API_KEY),
+    });
+  }
+
+  if (req.method === 'POST') {
+    let b; try { b = await req.json(); } catch (e) { return fail('请求体不是合法 JSON'); }
+    const em = String(b.email || '').trim();
+    if (em && !qValidEmail(em)) return fail('邮箱格式不对，请检查一下');
+    const u = await env.KV.get(qUser(admin.id), 'json');
+    if (!u) return fail('账号不存在', 404);
+    const old = String(u.email || '').trim();
+    u.email = em;
+    u.emailAt = Date.now();
+    await env.KV.put(qUser(admin.id), JSON.stringify(u));
+
+    /* ★★★ 绑定 / 换绑的那一刻，**立刻**给这个邮箱发一封确认信；
+       取消绑定的那一刻，给**旧邮箱**发一封「以后不会再收到通知」的告知信。
+       ① 告诉本人"绑好了" / "已关闭"；
+       ② 顺便验证这个邮箱**真的能收到** —— 被抑制、进垃圾箱、发信报错，
+          都会在这封信上暴露出来，不用等到真有考试要复核时才发现收不到。
+       ★ 保存本身**不受邮件影响**：发信失败照样保存成功，只在返回值里带出去。
+       ★ 邮箱没变（重复点保存）就不重复发，免得刷屏。 */
+    let mail = { sent: false, skipped: true, error: '' };
+    if (em && em !== old) {
+      mail = await qSendMail(env, em, qBindMail(admin.name, em, u.emailAt));
+    } else if (!em && old) {
+      /* 本人自己把框清空 → 往旧邮箱发一封"不再通知"的信（标明是自己操作的） */
+      mail = await qSendMail(env, old, qUnbindMail(admin.name, old, u.emailAt, '你本人取消了邮件通知', admin.name, true));
+    }
+    return json({
+      ok: true, email: em, changed: em !== old,
+      mailSent: !!mail.sent,
+      mailSkipped: (em === old),
+      mailError: mail.error || '',
+    });
   }
 
   return fail('不支持的方法', 405);
@@ -4541,6 +5520,11 @@ async function handleProxy(req, env) {
 async function route(req, env) {
   const url = new URL(req.url);
   const p = url.pathname;
+  /* ★ 用量探针：每次调用从零开始计数，由入口（[[default]].js）取走后并入 KV。
+     探针**默认关闭**（env.Q_PROBE==='1' 才开）—— 它自己会多一次读+写。 */
+  qStatsReset();
+  if (env.Q_PROBE === '1') env = qWrapKv(env);
+  Q_STATS.calls++;
 
   if (req.method === 'OPTIONS') {
     return new Response(null, { status: 204, headers: withCors(req, env, {
@@ -4572,6 +5556,7 @@ async function route(req, env) {
     if (p === '/api/q/submit')   return withJson(await handleQSubmit(req, env), req, env);
     if (p === '/api/q/paper')    return withJson(await handleQPaper(req, env), req, env);
     if (p === '/api/q/grade-one') return withJson(await handleQGradeOne(req, env), req, env);
+    if (p === '/api/q/grade-many') return withJson(await handleQGradeMany(req, env), req, env);
     if (p === '/api/q/finish')  return withJson(await handleQFinish(req, env), req, env);
     if (p === '/api/q/my/subs') return withJson(await handleQMySubs(req, env), req, env);
     if (p.startsWith('/api/q/my/subs/')) {
@@ -4602,6 +5587,46 @@ async function route(req, env) {
     if (p === '/api/q/quiz/export') return withJson(await handleQQuizExport(req, env), req, env);
     if (p === '/api/q/admin/users') return withJson(await handleQAdminUsers(req, env, p), req, env);
     if (p.startsWith('/api/q/admin/users/')) return withJson(await handleQAdminUsers(req, env, p), req, env);
+    /* ★ 用量探针读数（管理员）：rd/wr/out 分别是这次累计的读、写、输出字节 */
+    if (p === '/api/q/admin/bytes') {
+      const admin = await isQuizAdmin(req, env);
+      if (!admin) return withJson(fail('需要管理员权限', 403), req, env);
+      const cur = (await env.KV.get('q:stats:bytes', 'json')) || { rd: 0, rdN: 0, wr: 0, wrN: 0, out: 0, outN: 0, calls: 0 };
+      return withJson(json({ ok: true, total: cur, last: qStatsSnapshot() }), req, env);
+    }
+
+    if (p === '/api/q/admin/email') return withJson(await handleQAdminEmail(req, env), req, env);
+    /* ★★ 服务器出网状态（管理员可见）。
+       ★ 2026-11-26：EdgeOne 免费版 Cloud Functions 的「数据传输」配额（5 GB / 30 天窗口）
+         用满后，平台会在**出站链路**上直接拒 —— 报错是 fetch failed，
+         cause 里带 OUTBOUND_RESTRICTED / egress quota。
+         这时 AI 判分和站外邮件**全部失效**，但站点其它部分完全正常，
+         不告诉管理员就只会看到一堆"网络异常，请人工判分"。
+         这里做一次轻量探测，让管理后台能直接显示"平台配额超了"。 */
+    if (p === '/api/q/admin/egress') {
+      const admin = await isQuizAdmin(req, env);
+      if (!admin) return withJson(fail('需要管理员权限', 403), req, env);
+      const out = { ok: true, reason: '', at: Date.now() };
+      try {
+        const probe = await fetch('https://api.resend.com/domains', {
+          headers: { 'Authorization': 'Bearer ' + (env.RESEND_API_KEY || '') },
+        });
+        if (!probe.ok) { out.ok = false; out.reason = '邮件服务返回 HTTP ' + probe.status; }
+      } catch (e) {
+        const c = e && e.cause ? String(e.cause.message || e.cause) : '';
+        out.ok = false;
+        out.reason = /egress|quota|OUTBOUND_RESTRICTED|PagesLimit/i.test(c)
+          ? 'EdgeOne 出站配额已用满（Cloud Functions 数据传输超限）'
+          : ('出网失败：' + String((e && e.message) || e).slice(0, 80));
+      }
+      /* ★★ 2026-11-26 修：必须用 withJson 补 CORS 头。
+         原来这里直接 `return json(out)` —— 全站**唯一**一个不带 CORS 头的接口。
+         浏览器从 droneerquestionbank.top 跨域调它 → 响应读不到 →
+         前端 Auth.api 捕获异常 → 当成"出网失败"显示红条。
+         症状：服务器出网明明正常（Resend 200），管理员却一直看到
+         「⚠ 服务器出网被限制 · 出网失败」。 */
+      return withJson(json(out), req, env);
+    }
     if (p === '/api/q/admin/online') return withJson(await handleQAdminOnline(req, env), req, env);
     if (p === '/api/q/admin/setup')  return withJson(await handleQAdminSetup(req, env), req, env);
     if (p === '/api/guest')   return withJson(await handleGuest(req, env), req, env);
@@ -4644,13 +5669,17 @@ async function route(req, env) {
         strongRead: typeof env.KV._strong === 'function' ? env.KV._strong() : null,
         configured: !!(env.SESSION_SECRET && env.MODEL_API_KEY),
         hasSecret: !!env.SESSION_SECRET, hasModelKey: !!env.MODEL_API_KEY,
+        hasResend: !!env.RESEND_API_KEY,
         configSource: env.CONFIG_SOURCE || 'none',
         admin: !!admin, runtime: env.RUNTIME || 'unknown'
       });
     }
-    return json({ ok: false, error: '没有这个接口' }, 404);
+    /* ★ 404 / 500 也必须带 CORS 头。
+       原来这两个兜底直接 `return json(...)` → 跨域时浏览器读不到响应体，
+       只能看到笼统的「网络错误」，排查时完全看不出真实原因。 */
+    return withJson(json({ ok: false, error: '没有这个接口' }, 404), req, env);
   } catch (e) {
-    return json({ ok: false, error: '服务端出错：' + (e && e.message ? e.message : String(e)) }, 500);
+    return withJson(json({ ok: false, error: '服务端出错：' + (e && e.message ? e.message : String(e)) }, 500), req, env);
   }
 }
 
@@ -4666,4 +5695,4 @@ function withJson(resp, req, env) {
 
 export { route, kUser, kName, kSess, kIp, kUid, kLock,
          makeToken, verifyToken, TTL_SESSION, TTL_GUEST,
-         qRetryAllDue };
+         qRetryAllDue, qStatsSnapshot };

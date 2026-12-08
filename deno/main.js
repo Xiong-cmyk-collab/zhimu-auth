@@ -141,6 +141,11 @@ const pick = (envName, kvKey) => {
 const secret = pick('SESSION_SECRET', 'sessionSecret');
 const modelKey = pick('MODEL_API_KEY', 'modelApiKey');
 const origins = pick('ALLOW_ORIGINS', 'allowOrigins');
+/* ★ 站外邮件（Resend）—— 与 EdgeOne 版保持同一套读法。
+   这台 Deno 跑的是 AI 工作台、不是答题站，所以这里不会配 key，
+   core.js 里的发信逻辑会自动跳过（站内通知不受影响）。 */
+const resendKey = pick('RESEND_API_KEY', 'resendApiKey');
+const resendFrom = pick('RESEND_FROM', 'resendFrom');
 if (secret.from === 'kv' || modelKey.from === 'kv' || origins.from === 'kv') configSource = 'kv';
 else if (secret.from === 'env' && modelKey.from === 'env') configSource = 'env';
 
@@ -160,6 +165,8 @@ const env = {
   MODEL_NAME: Deno.env.get('MODEL_NAME') || kvConfig.modelName || 'MiniMax-M3.1-Flash',
   MODEL_API_KEY: modelKey.value,
   ALLOW_ORIGINS: origins.value,
+  RESEND_API_KEY: resendKey.value,
+  RESEND_FROM: resendFrom.value,
   PBKDF2_ITER: Deno.env.get('PBKDF2_ITER') || '',
   RUNTIME: 'deno-deploy'
 };
